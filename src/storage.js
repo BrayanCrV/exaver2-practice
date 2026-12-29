@@ -1,18 +1,19 @@
 import { firebaseConfig, isFirebaseConfigured } from './firebase-config.js';
 
-const STORAGE_KEY = 'exaver2_progress_v1';
-const DRAFT_KEY_PREFIX = 'exaver2_draft_';
-const HISTORY_SEEDED_KEY = 'exaver2_history_seeded_v1';
+const STORAGE_KEY = 'exaver2_progress_v2';
+const DRAFT_KEY_PREFIX = 'exaver2_draft_v2_';
+const HISTORY_SEEDED_KEY = 'exaver2_history_seeded_v2';
 
 /**
  * Progress record shape per challengeId (string):
  * {
  *   id: number,
- *   status: 'completed' | 'delivered' | 'pending',
+ *   status: 'completed' | 'pending',
  *   score: number | null,          // 0..8 when completed
  *   total: 8,
  *   errorsCount: number | null,    // 8 - score when completed
  *   answers: { "23": "A", ... } | null,
+ *   acceptedAlternatives?: { [gapNumber: string]: string },
  *   completedAt: string | null,    // ISO string
  *   updatedAt: number,             // epoch ms for conflict resolution
  *   attempts: number,
@@ -24,6 +25,23 @@ let firebaseCtx = null;
 let currentUser = null;
 let progressMap = {};
 let listeners = new Set();
+
+function cleanupLegacyStorage() {
+  try {
+    localStorage.removeItem('exaver2_progress_v1');
+    localStorage.removeItem('exaver2_history_seeded_v1');
+    const toRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('exaver2_draft_') && !k.startsWith(DRAFT_KEY_PREFIX)) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) {
+      localStorage.removeItem(k);
+    }
+  } catch {}
+}
 
 function notify() {
   for (const fn of listeners) {
@@ -102,6 +120,7 @@ function pickNewer(a, b) {
 }
 
 export async function initStorage(initialHistory) {
+  cleanupLegacyStorage();
   progressMap = readLocalProgress();
 
   // Seed initial history from control-reserva-exaver2.md only once per challenge without overwriting newer records
@@ -261,12 +280,34 @@ export function exportProgressJson() {
   return JSON.stringify(
     {
       exportedAt: new Date().toISOString(),
-      version: 1,
+      version: 2,
       progress: progressMap,
     },
     null,
     2
   );
+}
+
+export function resetToInitialHistory(initialHistory) {
+  const nextMap = {};
+  if (initialHistory && initialHistory.records) {
+    for (const [idStr, rec] of Object.entries(initialHistory.records)) {
+      nextMap[idStr] = { ...rec, updatedAt: rec.updatedAt || 1 };
+    }
+  }
+  progressMap = nextMap;
+  try {
+    const toRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('exaver2_draft_')) toRemove.push(k);
+    }
+    for (const k of toRemove) localStorage.removeItem(k);
+    localStorage.setItem(HISTORY_SEEDED_KEY, '1');
+  } catch {}
+  writeLocalProgress(progressMap);
+  notify();
+  return progressMap;
 }
 
 export async function importProgressJson(text) {

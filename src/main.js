@@ -15,6 +15,7 @@ import {
   signOutUser,
   exportProgressJson,
   importProgressJson,
+  resetToInitialHistory,
 } from './storage.js';
 
 const LETTERS = ['A', 'B', 'C'];
@@ -111,9 +112,6 @@ function hasErrors(id) {
 }
 
 function getNextPendingItem() {
-  const startFrom = state.initialHistory?.nextPending || 19;
-  const fromPreferred = state.index.find((item) => item.id >= startFrom && !isCompleted(item.id));
-  if (fromPreferred) return fromPreferred;
   return state.index.find((item) => !isCompleted(item.id)) || state.index[0] || null;
 }
 
@@ -248,7 +246,12 @@ async function openChallenge(id, mode = 'practice') {
       const rec = getRecord(id);
       if (rec?.answers) {
         state.answers = { ...rec.answers };
-        state.lastResult = computeResult(challenge, state.answers, rec.completedAt);
+        state.lastResult = computeResult(
+          challenge,
+          state.answers,
+          rec.completedAt,
+          rec.acceptedAlternatives || null
+        );
         state.view = 'feedback';
         history.replaceState(null, '', `#/reto/${id}/feedback`);
         window.scrollTo({ top: 0, behavior: 'auto' });
@@ -278,11 +281,13 @@ function goHome() {
   render();
 }
 
-function computeResult(challenge, answers, completedAt) {
+function computeResult(challenge, answers, completedAt, acceptedAlternatives = null) {
   let score = 0;
   const details = challenge.questions.map((q) => {
     const userChoice = answers[String(q.number)] || null;
-    const isCorrect = userChoice === q.key;
+    const isCorrect =
+      userChoice === q.key ||
+      Boolean(acceptedAlternatives && acceptedAlternatives[String(q.number)] === userChoice);
     if (isCorrect) score++;
     return {
       question: q,
@@ -362,13 +367,10 @@ function renderHome() {
   const slice = filtered.slice(0, state.visibleCount);
   const remaining = filtered.length - slice.length;
 
-  const nextRec = nextItem ? getRecord(nextItem.id) : null;
   const nextLabel = nextItem
-    ? nextRec?.status === 'delivered'
-      ? 'Reto entregado sin respuestas'
-      : isCompleted(nextItem.id)
-        ? 'Repasar reto'
-        : 'Siguiente reto pendiente'
+    ? isCompleted(nextItem.id)
+      ? 'Repasar reto'
+      : 'Siguiente reto pendiente'
     : 'Completado';
 
   return `
@@ -453,7 +455,29 @@ function renderHome() {
           </div>
         ` : `
           <div class="challenge-list">
-            ${slice.map((item) => renderChallengeItem(item, nextItem?.id)).join('')}
+            ${slice.map((item, idx) => {
+              let bridge = '';
+              if (state.filter === 'pending' && !state.search.trim()) {
+                const prevId = idx === 0 ? 0 : slice[idx - 1].id;
+                if (item.id - prevId > 1) {
+                  const fromId = prevId + 1;
+                  const toId = item.id - 1;
+                  const count = toId - fromId + 1;
+                  bridge = `
+                    <button class="completed-bridge" type="button" data-switch-filter="completed">
+                      <span class="completed-bridge-main">
+                        <span class="completed-bridge-icon" aria-hidden="true">${icons.check}</span>
+                        <span>${count === 1
+                          ? `Reto ${fromId} ya completado con constancia`
+                          : `Retos ${fromId} al ${toId} ya completados con constancia (${count})`}</span>
+                      </span>
+                      <span class="completed-bridge-action">Ver completados →</span>
+                    </button>
+                  `;
+                }
+              }
+              return `${bridge}${renderChallengeItem(item, nextItem?.id)}`;
+            }).join('')}
           </div>
           ${remaining > 0 ? `
             <div class="list-more-wrap">
@@ -504,8 +528,6 @@ function renderChallengeItem(item, nextId) {
     badge = `<span class="status-badge ok tabular">${rec.score}/${rec.total}</span>`;
   } else if (err) {
     badge = `<span class="status-badge errors tabular">${rec.score}/${rec.total}</span>`;
-  } else if (rec?.status === 'delivered') {
-    badge = `<span class="status-badge pending">Entregado</span>`;
   }
 
   const dateText = rec?.completedAt ? formatDate(rec.completedAt) : (rec?.fromInitialHistory && done ? 'Historial inicial' : '');
@@ -932,6 +954,9 @@ function renderSyncModal() {
             ${icons.upload} Importar respaldo (JSON)
             <input type="file" accept="application/json,.json" id="input-import-progress" class="sr-only" />
           </label>
+          <button class="btn btn-ghost btn-block" type="button" id="btn-reset-initial" style="color:var(--err);margin-top:4px">
+            ${icons.refresh} Restablecer a constancia inicial (retos 2–16)
+          </button>
         </div>
       </div>
     </div>
@@ -1134,6 +1159,15 @@ function bindEvents() {
     });
   });
 
+  appEl.querySelectorAll('[data-switch-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.filter = btn.dataset.switchFilter;
+      state.visibleCount = PAGE_SIZE;
+      render();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  });
+
   const searchInput = document.getElementById('search-input');
   if (searchInput) {
     searchInput.addEventListener('input', (e) => {
@@ -1271,6 +1305,18 @@ function bindEvents() {
       showToast(err.message || 'Error al importar respaldo');
     }
   });
+  document.getElementById('btn-reset-initial')?.addEventListener('click', () => {
+    const ok = window.confirm(
+      '¿Restablecer todo el progreso local a la constancia inicial (retos 2–16 completados y resto pendientes desde el reto 1)?'
+    );
+    if (!ok) return;
+    resetToInitialHistory(state.initialHistory);
+    state.modalOpen = false;
+    state.filter = 'pending';
+    state.visibleCount = PAGE_SIZE;
+    showToast('Progreso restablecido a la constancia inicial');
+    render();
+  });
 }
 
 /* ==========================================================================
@@ -1287,7 +1333,7 @@ async function bootstrap() {
     if (!idxRes.ok) throw new Error(`index.json HTTP ${idxRes.status}`);
     const idxData = await idxRes.json();
     state.index = idxData.items || [];
-    state.initialHistory = histRes.ok ? await histRes.json() : { nextPending: 19, records: {} };
+    state.initialHistory = histRes.ok ? await histRes.json() : { nextPending: 1, records: {} };
 
     await initStorage(state.initialHistory);
     ensureMasterBundle();

@@ -6,8 +6,8 @@ Unify all 181 EXAVER 2 Paper One, Part 5 challenges from Google Drive into:
   - public/data/challenges/reto-NNN.json (normalized per-challenge payloads)
 
 Supports BOTH formats with zero content alteration:
-  - Retos 3..69 (.json)
-  - Retos 70..183 (.md)
+  - Retos 1..67 (.json)
+  - Retos 68..181 (.md)
 """
 import json
 import os
@@ -15,7 +15,7 @@ import re
 import sys
 from pathlib import Path
 
-RAW_DIR = Path("/tmp/exaver_raw")
+RAW_DIR = Path("/tmp/exaver_normalized")
 OUT_DIR = Path("/home/antigravity/exaver2-app/public/data")
 CHALLENGES_DIR = OUT_DIR / "challenges"
 
@@ -261,48 +261,62 @@ def parse_md_challenge(path: Path) -> dict:
     }
 
 
-def parse_control_history(path: Path) -> dict:
+def parse_control_history(path: Path, challenges_by_id: dict) -> dict:
     text = path.read_text(encoding="utf-8")
-    next_m = re.search(r"Próximo reto por entregar:\s*\*\*(\d+)\*\*", text)
-    next_pending = int(next_m.group(1)) if next_m else 19
+    m = re.search(
+        r"<!-- Recuperación persistente y versiones actuales:\s*(\[.*\])\s*-->",
+        text,
+        flags=re.DOTALL,
+    )
+    if not m:
+        raise ValueError("Missing persistent recovery JSON comment in control-reserva-exaver2.md")
+    arr = json.loads(m.group(1))
 
     records = {}
-    for line in text.splitlines():
-        m = re.match(r"^\|\s*(\d+)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|$", line.strip())
-        if not m:
+    for entry in arr:
+        if entry.get("estado") != "corregido":
             continue
-        cid = int(m.group(1))
-        state = m.group(2).strip()
-        sc_m = re.search(r"Corregido:\s*(\d+)\s*/\s*(\d+)", state, re.IGNORECASE)
-        if sc_m:
-            score = int(sc_m.group(1))
-            total = int(sc_m.group(2))
-            records[str(cid)] = {
-                "id": cid,
-                "status": "completed",
-                "score": score,
-                "total": total,
-                "errorsCount": total - score,
-                "answers": None,
-                "completedAt": None,
-                "updatedAt": 1,
-                "attempts": 1,
-                "fromInitialHistory": True,
-            }
-        elif "sin respuestas" in state.lower():
-            records[str(cid)] = {
-                "id": cid,
-                "status": "delivered",
-                "score": None,
-                "total": 8,
-                "errorsCount": None,
-                "answers": None,
-                "completedAt": None,
-                "updatedAt": 1,
-                "attempts": 0,
-                "fromInitialHistory": True,
+        cid = int(entry["reto"])
+        res = entry.get("resultado") or {}
+        score = int(res["aciertos"])
+        total = int(res.get("total", 8))
+
+        resp = res.get("respuestas")
+        answers = None
+        if isinstance(resp, list) and len(resp) == total:
+            answers = {str(23 + i): str(resp[i]).strip().upper() for i in range(total)}
+        elif score == total and cid in challenges_by_id:
+            sorted_qs = sorted(challenges_by_id[cid]["questions"], key=lambda q: int(q["number"]))
+            answers = {str(q["number"]): q["key"].strip().upper() for q in sorted_qs}
+
+        fecha = res.get("fecha_local")
+        completed_at = f"{fecha}T12:00:00Z" if fecha else None
+
+        rec = {
+            "id": cid,
+            "status": "completed",
+            "score": score,
+            "total": total,
+            "errorsCount": total - score,
+            "answers": answers,
+            "completedAt": completed_at,
+            "updatedAt": 1,
+            "attempts": 1,
+            "fromInitialHistory": True,
+        }
+
+        alt_list = res.get("alternativas_validas")
+        if isinstance(alt_list, list) and alt_list:
+            rec["acceptedAlternatives"] = {
+                str(a["hueco"]): str(a["elegida"]).strip().upper()
+                for a in alt_list
+                if "hueco" in a and "elegida" in a
             }
 
+        records[str(cid)] = rec
+
+    # First uncompleted challenge in 1..181
+    next_pending = next((i for i in range(1, 182) if str(i) not in records), 1)
     return {
         "nextPending": next_pending,
         "records": records,
@@ -311,6 +325,10 @@ def parse_control_history(path: Path) -> dict:
 
 def main():
     CHALLENGES_DIR.mkdir(parents=True, exist_ok=True)
+    # Remove any old challenge files (e.g. reto-182.json, reto-183.json)
+    for old_file in CHALLENGES_DIR.glob("reto-*.json"):
+        old_file.unlink()
+
     files = sorted(RAW_DIR.iterdir())
     challenges = []
     errors = []
@@ -342,9 +360,10 @@ def main():
             errors.append((f.name, str(e)))
 
     challenges.sort(key=lambda x: x["id"])
+    challenges_by_id = {c["id"]: c for c in challenges}
     index_data = {
         "total": len(challenges),
-        "generatedFrom": "Exaver (Google Drive, read-only)",
+        "generatedFrom": "Exaver (Google Drive, normalized 1-181)",
         "items": [
             {
                 "id": c["id"],
@@ -359,14 +378,14 @@ def main():
     (OUT_DIR / "index.json").write_text(json.dumps(index_data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     (OUT_DIR / "challenges.json").write_text(json.dumps(challenges, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
-    history = parse_control_history(RAW_DIR / "control-reserva-exaver2.md")
+    history = parse_control_history(RAW_DIR / "control-reserva-exaver2.md", challenges_by_id)
     (OUT_DIR / "initial-history.json").write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(f"Unified challenges: {len(challenges)}")
     print(f"JSON count: {sum(1 for c in challenges if c['format'] == 'json')}")
     print(f"MD count:   {sum(1 for c in challenges if c['format'] == 'md')}")
     ids = [c["id"] for c in challenges]
-    expected = list(range(3, 184))
+    expected = list(range(1, 182))
     missing = sorted(set(expected) - set(ids))
     print(f"Missing IDs: {missing}")
     print(f"Total questions: {sum(len(c['questions']) for c in challenges)}")
@@ -379,6 +398,7 @@ def main():
             print(f"  - {name}: {msg}")
         sys.exit(1)
     assert len(challenges) == 181, f"Expected 181 challenges, got {len(challenges)}"
+    assert ids == expected, f"Expected exact 1..181, got {min(ids)}..{max(ids)}"
     print("ALL 181 CHALLENGES VERIFIED SUCCESSFULLY!")
 
 

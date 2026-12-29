@@ -653,6 +653,56 @@ svg {
   color: var(--warn);
 }
 
+.completed-bridge {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  padding: 11px 14px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--ok-border);
+  background: var(--ok-soft);
+  color: var(--ok);
+  text-align: left;
+  font-size: 0.82rem;
+  font-weight: 600;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.completed-bridge:hover {
+  border-style: solid;
+  border-color: var(--ok);
+}
+
+.completed-bridge-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.completed-bridge-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  color: var(--ok);
+  flex-shrink: 0;
+}
+
+.completed-bridge-action {
+  font-size: 0.78rem;
+  font-weight: 700;
+  white-space: nowrap;
+  margin-left: auto;
+}
+
 .challenge-body {
   flex: 1;
   min-width: 0;
