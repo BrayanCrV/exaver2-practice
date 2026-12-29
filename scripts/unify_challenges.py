@@ -325,8 +325,17 @@ def parse_control_history(path: Path, challenges_by_id: dict) -> dict:
 
 def main():
     CHALLENGES_DIR.mkdir(parents=True, exist_ok=True)
-    # Remove any old challenge files (e.g. reto-182.json, reto-183.json)
+    # Preserve any existing enriched distractor `usage` fields before regenerating
+    saved_usage = {}
     for old_file in CHALLENGES_DIR.glob("reto-*.json"):
+        try:
+            old_data = json.loads(old_file.read_text(encoding="utf-8"))
+            old_cid = int(old_data["id"])
+            for q in old_data.get("questions", []):
+                if "usage" in q:
+                    saved_usage[(old_cid, int(q["number"]))] = q["usage"]
+        except Exception:
+            pass
         old_file.unlink()
 
     files = sorted(RAW_DIR.iterdir())
@@ -352,6 +361,11 @@ def main():
             joined = "\n".join(item["paragraphs"])
             for g in range(23, 31):
                 assert f"[{g}]" in joined, f"Reto {item['id']}: missing [{g}] in article"
+
+            for q in item["questions"]:
+                key_pair = (int(item["id"]), int(q["number"]))
+                if key_pair in saved_usage:
+                    q["usage"] = saved_usage[key_pair]
 
             challenges.append(item)
             out_file = CHALLENGES_DIR / f"reto-{item['id']:03d}.json"

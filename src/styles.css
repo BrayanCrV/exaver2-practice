@@ -1599,6 +1599,96 @@ svg {
   overflow-wrap: break-word;
 }
 
+.fb-opt-expandable {
+  padding: 0;
+  transition: border-color 0.15s ease;
+}
+
+.fb-opt-expandable:hover {
+  border-color: var(--accent-border);
+}
+
+.fb-opt-summary {
+  list-style: none;
+  padding: 11px 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.fb-opt-summary::-webkit-details-marker {
+  display: none;
+}
+
+.fb-usage-cue {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.fb-usage-chevron {
+  display: inline-flex;
+  transition: transform 0.18s ease;
+}
+
+.fb-opt-expandable[open] .fb-usage-chevron {
+  transform: rotate(180deg);
+}
+
+.fb-usage-panel {
+  margin: 0 12px 12px;
+  padding: 10px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--accent-border);
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
+}
+
+.fb-usage-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  margin-bottom: 7px;
+  font-size: 0.82rem;
+}
+
+.fb-usage-label {
+  font-size: 0.69rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--accent);
+}
+
+.fb-usage-pattern {
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: break-word;
+}
+
+.fb-usage-en {
+  margin: 0 0 4px;
+  padding-left: 9px;
+  border-left: 2px solid var(--accent);
+  font-family: var(--font-serif);
+  font-size: 0.96rem;
+  line-height: 1.5;
+  color: var(--ink);
+  overflow-wrap: break-word;
+}
+
+.fb-usage-es {
+  margin: 0;
+  padding-left: 11px;
+  font-size: 0.82rem;
+  line-height: 1.48;
+  color: var(--ink-secondary);
+  overflow-wrap: break-word;
+}
+
 /* Resolved Article & Paragraph-by-Paragraph Translation */
 .resolved-card {
   padding: 20px 18px;

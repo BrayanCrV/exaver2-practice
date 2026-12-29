@@ -901,17 +901,45 @@ function renderFeedbackCard({ question: q, userChoice, isCorrect }) {
             const word = q.options[idx];
             const sent = q.sentences?.[idx] || null;
             const exp = q.explanations[idx] || '';
+            const usage = !isKey && Array.isArray(q.usage) ? q.usage[idx] : null;
+
+            if (!usage) {
+              return `
+                <div class="fb-opt-item ${isKey ? 'opt-key' : isUserWrong ? 'opt-user-wrong' : ''}">
+                  <div class="fb-opt-head">
+                    <span>${letter} — ${escapeHtml(word)}</span>
+                    ${isKey ? `<span class="fb-opt-tag key">Correcta</span>` : ''}
+                    ${isUserWrong ? `<span class="fb-opt-tag yours">Tu elección</span>` : ''}
+                  </div>
+                  ${sent ? `<p class="fb-opt-sentence" lang="en">«${escapeHtml(sent)}»</p>` : ''}
+                  <p class="fb-opt-text">${escapeHtml(exp)}</p>
+                </div>
+              `;
+            }
 
             return `
-              <div class="fb-opt-item ${isKey ? 'opt-key' : isUserWrong ? 'opt-user-wrong' : ''}">
-                <div class="fb-opt-head">
-                  <span>${letter} — ${escapeHtml(word)}</span>
-                  ${isKey ? `<span class="fb-opt-tag key">Correcta</span>` : ''}
-                  ${isUserWrong ? `<span class="fb-opt-tag yours">Tu elección</span>` : ''}
+              <details class="fb-opt-item fb-opt-expandable ${isUserWrong ? 'opt-user-wrong' : ''}" data-opt-usage="${q.number}-${letter}">
+                <summary class="fb-opt-summary">
+                  <div class="fb-opt-head">
+                    <span>${letter} — ${escapeHtml(word)}</span>
+                    ${isUserWrong ? `<span class="fb-opt-tag yours">Tu elección</span>` : ''}
+                  </div>
+                  ${sent ? `<p class="fb-opt-sentence" lang="en">«${escapeHtml(sent)}»</p>` : ''}
+                  <p class="fb-opt-text">${escapeHtml(exp)}</p>
+                  <span class="fb-usage-cue">
+                    <span>Ver cómo sí se usa «${escapeHtml(word)}»</span>
+                    <span class="fb-usage-chevron" aria-hidden="true">${icons.chevronDown}</span>
+                  </span>
+                </summary>
+                <div class="fb-usage-panel">
+                  <div class="fb-usage-row">
+                    <span class="fb-usage-label">Construcción</span>
+                    <span class="fb-usage-pattern">${escapeHtml(usage.pattern)}</span>
+                  </div>
+                  <p class="fb-usage-en" lang="en">“${escapeHtml(usage.example_en)}”</p>
+                  <p class="fb-usage-es" lang="es">${escapeHtml(usage.example_es)}</p>
                 </div>
-                ${sent ? `<p class="fb-opt-sentence" lang="en">«${escapeHtml(sent)}»</p>` : ''}
-                <p class="fb-opt-text">${escapeHtml(exp)}</p>
-              </div>
+              </details>
             `;
           }).join('')}
         </div>
