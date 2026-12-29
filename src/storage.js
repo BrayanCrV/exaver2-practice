@@ -123,9 +123,9 @@ export async function initStorage(initialHistory) {
   cleanupLegacyStorage();
   progressMap = readLocalProgress();
 
-  // Seed initial history from control-reserva-exaver2.md only once per challenge without overwriting newer records
-  const alreadySeeded = localStorage.getItem(HISTORY_SEEDED_KEY) === '1';
-  if (initialHistory && initialHistory.records && !alreadySeeded) {
+  // Seed initial history from control-reserva-exaver2.md only once on a fresh device (never after explicit zero-reset)
+  const seedState = localStorage.getItem(HISTORY_SEEDED_KEY);
+  if (initialHistory && initialHistory.records && !seedState) {
     for (const [idStr, rec] of Object.entries(initialHistory.records)) {
       if (!progressMap[idStr]) {
         progressMap[idStr] = { ...rec, updatedAt: rec.updatedAt || 1 };
@@ -135,16 +135,6 @@ export async function initStorage(initialHistory) {
     try {
       localStorage.setItem(HISTORY_SEEDED_KEY, '1');
     } catch {}
-  } else if (initialHistory && initialHistory.records) {
-    // Fill any missing initial records only if never completed
-    let changed = false;
-    for (const [idStr, rec] of Object.entries(initialHistory.records)) {
-      if (!progressMap[idStr]) {
-        progressMap[idStr] = { ...rec, updatedAt: rec.updatedAt || 1 };
-        changed = true;
-      }
-    }
-    if (changed) writeLocalProgress(progressMap);
   }
 
   // Dynamically initialize Firebase only if configured
@@ -307,6 +297,39 @@ export function resetToInitialHistory(initialHistory) {
   } catch {}
   writeLocalProgress(progressMap);
   notify();
+  return progressMap;
+}
+
+export async function resetAllProgressToZero() {
+  progressMap = {};
+  try {
+    const toRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('exaver2_draft_')) toRemove.push(k);
+    }
+    for (const k of toRemove) localStorage.removeItem(k);
+    localStorage.setItem(HISTORY_SEEDED_KEY, 'zero');
+  } catch {}
+  writeLocalProgress(progressMap);
+  notify();
+
+  if (firebaseCtx && currentUser) {
+    try {
+      const { db, fsMod } = firebaseCtx;
+      const colRef = fsMod.collection(db, 'users', currentUser.uid, 'progress');
+      const snap = await fsMod.getDocs(colRef);
+      const batch = fsMod.writeBatch(db);
+      let count = 0;
+      snap.forEach((docSnap) => {
+        batch.delete(docSnap.ref);
+        count++;
+      });
+      if (count > 0) await batch.commit();
+    } catch (e) {
+      console.warn('Could not clear Firestore progress:', e);
+    }
+  }
   return progressMap;
 }
 

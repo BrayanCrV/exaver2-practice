@@ -16,6 +16,7 @@ import {
   exportProgressJson,
   importProgressJson,
   resetToInitialHistory,
+  resetAllProgressToZero,
 } from './storage.js';
 
 const LETTERS = ['A', 'B', 'C'];
@@ -44,6 +45,7 @@ const state = {
   // UI state
   theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
   modalOpen: false,
+  resetConfirmOpen: false,
   toastTimer: null,
 };
 
@@ -344,6 +346,16 @@ function renderHeader() {
           <button class="sync-chip" id="btn-open-sync" type="button" aria-label="Estado de guardado y sincronización">
             <span class="sync-dot ${user ? 'online' : ''}"></span>
             <span class="sync-label">${escapeHtml(syncLabel)}</span>
+          </button>
+          <button
+            class="reset-chip"
+            id="btn-open-reset-zero"
+            type="button"
+            aria-label="Resetear todos los ejercicios a cero"
+            title="Resetear todo desde cero (empezar en el reto 1)"
+          >
+            ${icons.refresh}
+            <span>Resetear</span>
           </button>
           <button
             class="icon-btn"
@@ -954,8 +966,37 @@ function renderSyncModal() {
             ${icons.upload} Importar respaldo (JSON)
             <input type="file" accept="application/json,.json" id="input-import-progress" class="sr-only" />
           </label>
-          <button class="btn btn-ghost btn-block" type="button" id="btn-reset-initial" style="color:var(--err);margin-top:4px">
-            ${icons.refresh} Restablecer a constancia inicial (retos 2–16)
+          <button class="btn btn-ghost btn-block" type="button" id="btn-modal-reset-zero" style="color:var(--err);margin-top:4px">
+            ${icons.refresh} Resetear todo desde cero (0 de 181)
+          </button>
+          <button class="btn btn-ghost btn-block" type="button" id="btn-reset-initial">
+            ${icons.refresh} Restaurar constancia precargada (retos 2–16)
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderResetConfirmModal() {
+  if (!state.resetConfirmOpen) return '';
+  return `
+    <div class="modal-backdrop" id="reset-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="reset-modal-title">
+      <div class="modal-panel">
+        <div class="modal-head">
+          <h2 class="modal-title" id="reset-modal-title">¿Empezar desde cero?</h2>
+          <button class="icon-btn" type="button" id="btn-close-reset-modal" aria-label="Cerrar">${icons.x}</button>
+        </div>
+        <div class="modal-section">
+          Se borrarán <strong>todos los ejercicios completados</strong> —incluyendo los 15 retos precargados— y cualquier borrador en curso.<br /><br />
+          Tu marcador quedará en <strong>0 de 181 completados</strong> para comenzar limpio desde el <strong>Reto 1</strong>.
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-danger btn-block" type="button" id="btn-confirm-reset-zero">
+            ${icons.refresh} Sí, resetear todo a cero
+          </button>
+          <button class="btn btn-secondary btn-block" type="button" id="btn-cancel-reset-zero">
+            Cancelar
           </button>
         </div>
       </div>
@@ -1011,6 +1052,7 @@ function render() {
       ${renderHeader()}
       ${bodyHtml}
       ${renderSyncModal()}
+      ${renderResetConfirmModal()}
     </div>
   `;
 
@@ -1027,7 +1069,13 @@ function bindHeaderEvents() {
     setTheme(state.theme === 'dark' ? 'light' : 'dark');
   });
   document.getElementById('btn-open-sync')?.addEventListener('click', () => {
+    state.resetConfirmOpen = false;
     state.modalOpen = true;
+    render();
+  });
+  document.getElementById('btn-open-reset-zero')?.addEventListener('click', () => {
+    state.modalOpen = false;
+    state.resetConfirmOpen = true;
     render();
   });
 }
@@ -1305,17 +1353,53 @@ function bindEvents() {
       showToast(err.message || 'Error al importar respaldo');
     }
   });
+  document.getElementById('btn-modal-reset-zero')?.addEventListener('click', () => {
+    state.modalOpen = false;
+    state.resetConfirmOpen = true;
+    render();
+  });
   document.getElementById('btn-reset-initial')?.addEventListener('click', () => {
-    const ok = window.confirm(
-      '¿Restablecer todo el progreso local a la constancia inicial (retos 2–16 completados y resto pendientes desde el reto 1)?'
-    );
-    if (!ok) return;
     resetToInitialHistory(state.initialHistory);
     state.modalOpen = false;
     state.filter = 'pending';
     state.visibleCount = PAGE_SIZE;
-    showToast('Progreso restablecido a la constancia inicial');
+    showToast('Constancia precargada restaurada (retos 2–16)');
     render();
+  });
+
+  // Reset-to-zero confirmation modal events
+  const resetBackdrop = document.getElementById('reset-modal-backdrop');
+  if (resetBackdrop) {
+    resetBackdrop.addEventListener('click', (e) => {
+      if (e.target === resetBackdrop) {
+        state.resetConfirmOpen = false;
+        render();
+      }
+    });
+  }
+  document.getElementById('btn-close-reset-modal')?.addEventListener('click', () => {
+    state.resetConfirmOpen = false;
+    render();
+  });
+  document.getElementById('btn-cancel-reset-zero')?.addEventListener('click', () => {
+    state.resetConfirmOpen = false;
+    render();
+  });
+  document.getElementById('btn-confirm-reset-zero')?.addEventListener('click', async () => {
+    await resetAllProgressToZero();
+    state.resetConfirmOpen = false;
+    state.modalOpen = false;
+    state.answers = {};
+    state.lastResult = null;
+    state.copyFallbackText = '';
+    state.filter = 'pending';
+    state.visibleCount = PAGE_SIZE;
+    state.view = 'home';
+    state.currentChallenge = null;
+    history.replaceState(null, '', '#/');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    render();
+    showToast('Todo reseteado: 0 de 181 completados');
   });
 }
 
