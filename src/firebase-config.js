@@ -1,16 +1,17 @@
+import defaultAppletConfig from '../firebase-applet-config.json';
+
 /**
- * Firebase configuration for optional Google Sign-In + Cloud Firestore sync.
+ * Firebase configuration for Email/Password + Google Sign-In + Cloud Firestore sync.
  *
- * When deployed via Antigravity Apps (Google Cloud Run) or Firebase Hosting,
- * provide values via Vite env vars (VITE_FIREBASE_*) or set window.__FIREBASE_CONFIG__
- * before the module script loads.
- *
- * When empty/unset, the app automatically operates seamlessly with localStorage.
+ * Uses firebase-applet-config.json by default (public Firebase Web SDK client config),
+ * so static GitHub Pages builds connect automatically. Can be overridden via
+ * window.__FIREBASE_CONFIG__ or Vite env vars (VITE_FIREBASE_*).
  */
 function readEnvConfig() {
   if (typeof window !== 'undefined' && window.__FIREBASE_CONFIG__?.apiKey) {
     return window.__FIREBASE_CONFIG__;
   }
+
   const env = import.meta.env || {};
   if (env.VITE_FIREBASE_API_KEY && env.VITE_FIREBASE_PROJECT_ID) {
     return {
@@ -20,8 +21,14 @@ function readEnvConfig() {
       storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || `${env.VITE_FIREBASE_PROJECT_ID}.firebasestorage.app`,
       messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
       appId: env.VITE_FIREBASE_APP_ID || '',
+      firestoreDatabaseId: env.VITE_FIREBASE_DATABASE_ID || defaultAppletConfig?.firestoreDatabaseId || '(default)',
     };
   }
+
+  if (defaultAppletConfig?.apiKey && defaultAppletConfig?.projectId) {
+    return defaultAppletConfig;
+  }
+
   return null;
 }
 

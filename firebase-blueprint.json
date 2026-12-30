@@ -1,0 +1,84 @@
+{
+  "entities": {
+    "ChallengeProgressRecord": {
+      "title": "Challenge Progress Record",
+      "description": "Completed EXAVER 2 Part 5 attempt record for one challenge (1..181).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "description": "Challenge ID from 1 to 181."
+        },
+        "status": {
+          "type": "string",
+          "description": "Completion status ('completed').",
+          "maxLength": 20
+        },
+        "score": {
+          "type": "integer",
+          "description": "Number of correct answers (0..8)."
+        },
+        "total": {
+          "type": "integer",
+          "description": "Total gaps in the challenge (8)."
+        },
+        "errorsCount": {
+          "type": "integer",
+          "description": "Number of incorrect/unanswered gaps (8 - score)."
+        },
+        "answers": {
+          "type": "object",
+          "description": "Map of gap numbers '23'..'30' to chosen option 'A'|'B'|'C'."
+        },
+        "acceptedAlternatives": {
+          "type": "object",
+          "description": "Optional map of gap numbers '23'..'30' to accepted alternative 'A'|'B'|'C'."
+        },
+        "completedAt": {
+          "type": "string",
+          "description": "ISO-8601 completion timestamp or null.",
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds for conflict resolution (0..9999999999999)."
+        },
+        "attempts": {
+          "type": "integer",
+          "description": "Positive integer attempt count (1..10000)."
+        },
+        "fromInitialHistory": {
+          "type": "boolean",
+          "description": "Always false in v3."
+        }
+      },
+      "required": ["id", "status", "score", "total", "errorsCount", "answers", "updatedAt"]
+    },
+    "UserProgressDoc": {
+      "title": "User Progress Document",
+      "description": "Single Firestore document per user storing all EXAVER 2 Part 5 progress to minimize reads (1 on sign-in) and writes (1 on save/import/reset).",
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "type": "integer",
+          "description": "Document schema version; must equal 3."
+        },
+        "updatedAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds timestamp of last write (0..9999999999999)."
+        },
+        "progress": {
+          "type": "object",
+          "description": "Map keyed by challenge ID string '1'..'181' to ChallengeProgressRecord (max 181 entries)."
+        }
+      },
+      "required": ["schemaVersion", "updatedAt", "progress"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserProgressDoc",
+      "description": "Private single-document progress store owned strictly by request.auth.uid == userId."
+    }
+  }
+}

@@ -1,8 +1,138 @@
 rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structure
+// (matching firebase-blueprint.json):
+//
+// Collection: users
+// Document ID: {userId} (must match request.auth.uid; no uid field in doc)
+// Entity: UserProgressDoc
+// Fields:
+//   - schemaVersion: int (required, must equal 3) - document schema version
+//   - updatedAt: int (required, 0..9999999999999) - epoch ms of last write
+//       (mutable within bounds for conflict resolution and full-doc overwrites)
+//   - progress: map (required, max 181 entries, keys strictly '1'..'181') -
+//       map of challenge ID strings to ChallengeProgressRecord objects:
+//         { id (int 1..181), status (string 'completed', <= 20 chars),
+//           score (int 0..8), total (int 8), errorsCount (int 8 - score),
+//           answers (map '23'..'30' -> 'A'|'B'|'C'),
+//           acceptedAlternatives (optional map '23'..'30' -> 'A'|'B'|'C'),
+//           completedAt (string <= 40 chars or null),
+//           updatedAt (int 0..9999999999999),
+//           attempts (optional int 1..10000),
+//           fromInitialHistory (optional bool, false in v3) }
+//
+// Notes on validation limits:
+//   - Firestore Security Rules CEL has no loops/lambdas, and unrolling field
+//     validators for all 181 dynamic keys would exceed the 1,000-expression
+//     evaluation limit. Top-level schema, exact field allowlist, types, bounds,
+//     progress key count (<= 181), and allowed key names ('1'..'181') are
+//     enforced here; Firestore enforces the 1 MiB document size cap natively.
+//   - Because there is no wildcard allow rule, all other collections and any
+//     subcollections under /users/{userId} (including legacy v2 progress
+//     subcollections) are denied by default.
+//
+// ===============================================================
+// Access Matrix
+// ===============================================================
+//
+// Path                   | Actor              | get   | list  | create | update | delete
+// -----------------------+--------------------+-------+-------+--------+--------+-------
+// /users/{userId}        | Unauthenticated    | deny  | deny  | deny   | deny   | deny
+// /users/{userId}        | Owner (uid == id)  | allow | deny  | valid* | valid* | allow
+// /users/{userId}        | Other auth user    | deny  | deny  | deny   | deny   | deny
+// /users/{userId}/**     | Anyone             | deny  | deny  | deny   | deny   | deny
+// All other paths        | Anyone             | deny  | deny  | deny   | deny   | deny
+//
+// * valid = passes isValidUserProgressDoc(request.resource.data)
+//
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /users/{userId}/{document=**} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated user.
+    function isAuthenticated() {
+      return request.auth != null;
     }
+
+    // Check if the authenticated user owns the document path.
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Validate that all required top-level fields exist.
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Validate that only explicitly allowed top-level fields exist.
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Allowed challenge ID keys ('1'..'181') matching public/data/index.json.
+    function validChallengeKeys() {
+      return [
+        '1', '2', '3', '4', '5', '6', '7', '8', '9', '10',
+        '11', '12', '13', '14', '15', '16', '17', '18', '19', '20',
+        '21', '22', '23', '24', '25', '26', '27', '28', '29', '30',
+        '31', '32', '33', '34', '35', '36', '37', '38', '39', '40',
+        '41', '42', '43', '44', '45', '46', '47', '48', '49', '50',
+        '51', '52', '53', '54', '55', '56', '57', '58', '59', '60',
+        '61', '62', '63', '64', '65', '66', '67', '68', '69', '70',
+        '71', '72', '73', '74', '75', '76', '77', '78', '79', '80',
+        '81', '82', '83', '84', '85', '86', '87', '88', '89', '90',
+        '91', '92', '93', '94', '95', '96', '97', '98', '99', '100',
+        '101', '102', '103', '104', '105', '106', '107', '108', '109', '110',
+        '111', '112', '113', '114', '115', '116', '117', '118', '119', '120',
+        '121', '122', '123', '124', '125', '126', '127', '128', '129', '130',
+        '131', '132', '133', '134', '135', '136', '137', '138', '139', '140',
+        '141', '142', '143', '144', '145', '146', '147', '148', '149', '150',
+        '151', '152', '153', '154', '155', '156', '157', '158', '159', '160',
+        '161', '162', '163', '164', '165', '166', '167', '168', '169', '170',
+        '171', '172', '173', '174', '175', '176', '177', '178', '179', '180',
+        '181'
+      ];
+    }
+
+    // ===============================================================
+    // Domain Validators (enforced on both create and update)
+    // ===============================================================
+
+    function isValidUserProgressDoc(data) {
+      return data is map &&
+        hasRequiredFields(data, ['schemaVersion', 'updatedAt', 'progress']) &&
+        hasOnlyAllowedFields(data, ['schemaVersion', 'updatedAt', 'progress']) &&
+        data.schemaVersion is int &&
+        data.schemaVersion == 3 &&
+        data.updatedAt is int &&
+        data.updatedAt >= 0 &&
+        data.updatedAt <= 9999999999999 &&
+        data.progress is map &&
+        data.progress.keys().size() <= 181 &&
+        data.progress.keys().hasOnly(validChallengeKeys());
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Private single-document progress store owned strictly by auth UID.
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create, update: if isOwner(userId) && isValidUserProgressDoc(request.resource.data);
+      allow delete: if isOwner(userId);
+    }
+
+    // Default deny: no wildcard allow rules; all subcollections and other paths are denied.
   }
 }

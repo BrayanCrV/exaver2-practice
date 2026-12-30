@@ -5,26 +5,30 @@ import {
   initStorage,
   subscribe,
   getUser,
-  getProgressMap,
   getRecord,
+  getSyncState,
   saveChallengeResult,
   saveDraftAnswers,
   loadDraftAnswers,
   clearDraftAnswers,
   signInWithGoogle,
+  signInWithEmail,
+  signUpWithEmail,
+  requestPasswordReset,
   signOutUser,
+  resolveGuestMerge,
   exportProgressJson,
   importProgressJson,
-  resetToInitialHistory,
   resetAllProgressToZero,
+  mapAuthError,
 } from './storage.js';
 
 const LETTERS = ['A', 'B', 'C'];
 const PAGE_SIZE = 30;
+const MAX_BACKUP_BYTES = 512 * 1024;
 
 const state = {
   index: [],
-  initialHistory: null,
   challengeCache: new Map(),
   loadingData: true,
   loadError: null,
@@ -44,12 +48,25 @@ const state = {
 
   // UI state
   theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
-  modalOpen: false,
-  resetConfirmOpen: false,
+  authTab: 'login',     // 'login' | 'signup' | 'forgot'
+  authBusy: false,
+  authMessage: null,    // { type: 'error' | 'success', text: string, showOpenInBrowser?: boolean }
+  showPassword: false,
+  lastUid: null,
   toastTimer: null,
 };
 
 const appEl = document.getElementById('app');
+
+let contentRootEl = null;
+let modalRootEl = null;
+let accountDialogEl = null;
+let resetDialogEl = null;
+let mergeDialogEl = null;
+let activeDialogType = null; // 'account' | 'reset' | 'merge' | null
+let lastRenderedAccountKey = '';
+let ariaAnnouncerEl = null;
+let ariaAnnounceTimer = null;
 
 /* ==========================================================================
    Helpers
@@ -90,7 +107,7 @@ function showToast(msg) {
   toast.textContent = msg;
   toast.classList.add('show');
   clearTimeout(state.toastTimer);
-  state.toastTimer = setTimeout(() => toast.classList.remove('show'), 2400);
+  state.toastTimer = setTimeout(() => toast.classList.remove('show'), 2800);
 }
 
 function setTheme(theme) {
@@ -101,7 +118,7 @@ function setTheme(theme) {
   try {
     localStorage.setItem('exaver2_theme', state.theme);
   } catch {}
-  render();
+  renderContent();
 }
 
 function isCompleted(id) {
@@ -194,6 +211,144 @@ function summarizeBrief(q) {
   return `${firstSentence} Se descartan ${others.join(' y ')}.`;
 }
 
+function getUserChipLabel(user) {
+  if (!user) return 'Local';
+  const rawName = (user.displayName || '').trim();
+  if (rawName && rawName !== 'Estudiante') {
+    return rawName.split(/\s+/)[0].slice(0, 14);
+  }
+  if (user.email) {
+    return user.email.split('@')[0].slice(0, 14);
+  }
+  return 'Cuenta';
+}
+
+function getUserInitials(user) {
+  const name = (user?.displayName || user?.email || 'U').trim();
+  const parts = name.split(/\s+/);
+  if (parts.length >= 2) {
+    return (parts[0][0] + parts[1][0]).toUpperCase();
+  }
+  return name.slice(0, 2).toUpperCase();
+}
+
+function isEmbeddedFrame() {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+/* ==========================================================================
+   Dialog Light-Dismiss Fallback & Accessible Form Validation Sync
+   ========================================================================== */
+
+function attachClosedByFallback(dialog) {
+  if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+  if (dialog.getAttribute('closedby') !== 'any') return;
+  const outside = (e) => {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let pressedOutside = false;
+  dialog.addEventListener('pointerdown', (e) => {
+    pressedOutside = outside(e);
+  });
+  dialog.addEventListener('pointerup', (e) => {
+    if (pressedOutside && outside(e)) dialog.close();
+  });
+}
+
+function ensureAriaAnnouncer() {
+  if (ariaAnnouncerEl) return ariaAnnouncerEl;
+  ariaAnnouncerEl = document.createElement('div');
+  ariaAnnouncerEl.setAttribute('aria-live', 'polite');
+  ariaAnnouncerEl.className = 'sr-only';
+  document.body.appendChild(ariaAnnouncerEl);
+  return ariaAnnouncerEl;
+}
+
+function initFormValidationA11y(form) {
+  if (!form) return;
+  const supportsUserInvalid = CSS.supports('selector(:user-invalid)');
+  const dirtyState = new WeakMap();
+  const announcer = ensureAriaAnnouncer();
+
+  const linkError = (el, shown) => {
+    const errorId = el.dataset.error;
+    if (!errorId) return;
+    const ids = (el.getAttribute('aria-describedby') || '')
+      .split(/\s+/)
+      .filter((id) => id && id !== errorId);
+    if (shown) ids.push(errorId);
+    if (ids.length) el.setAttribute('aria-describedby', ids.join(' '));
+    else el.removeAttribute('aria-describedby');
+  };
+
+  const updateField = (el, announce = false) => {
+    if (!el.matches?.('input')) return;
+    const invalid = supportsUserInvalid
+      ? el.matches(':user-invalid')
+      : (() => {
+          const st = dirtyState.get(el);
+          if (!st || !(st.hasInteracted && st.hasBlurred)) return false;
+          return !el.validity.valid;
+        })();
+
+    if (!supportsUserInvalid) {
+      el.classList.toggle('user-invalid-fallback', invalid);
+    }
+    el.setAttribute('aria-invalid', invalid ? 'true' : 'false');
+    linkError(el, invalid);
+
+    if (invalid && announce && el.dataset.error) {
+      const errNode = document.getElementById(el.dataset.error);
+      if (errNode) {
+        clearTimeout(ariaAnnounceTimer);
+        announcer.textContent = '';
+        ariaAnnounceTimer = setTimeout(() => {
+          announcer.textContent = errNode.textContent.trim();
+        }, 450);
+      }
+    }
+  };
+
+  form.querySelectorAll('input').forEach((el) => {
+    el.setAttribute('aria-invalid', 'false');
+  });
+
+  form.addEventListener(
+    'blur',
+    (e) => {
+      if (!e.target.matches?.('input')) return;
+      const st = dirtyState.get(e.target) || { hasInteracted: false, hasBlurred: false };
+      st.hasBlurred = true;
+      dirtyState.set(e.target, st);
+      updateField(e.target, true);
+    },
+    true
+  );
+
+  form.addEventListener('input', (e) => {
+    if (!e.target.matches?.('input')) return;
+    const st = dirtyState.get(e.target) || { hasInteracted: false, hasBlurred: false };
+    st.hasInteracted = true;
+    dirtyState.set(e.target, st);
+    updateField(e.target, false);
+  });
+
+  form.addEventListener(
+    'invalid',
+    (e) => {
+      if (!e.target.matches?.('input')) return;
+      dirtyState.set(e.target, { hasInteracted: true, hasBlurred: true });
+      updateField(e.target, false);
+    },
+    true
+  );
+}
+
 /* ==========================================================================
    Data Loading & Routing
    ========================================================================== */
@@ -224,11 +379,9 @@ async function loadChallenge(id) {
   const num = Number(id);
   if (state.challengeCache.has(num)) return state.challengeCache.get(num);
 
-  // Wait for master bundle first (instant & offline-capable)
   await ensureMasterBundle();
   if (state.challengeCache.has(num)) return state.challengeCache.get(num);
 
-  // Fallback to individual challenge file
   const meta = state.index.find((i) => i.id === num);
   const file = meta?.file || `reto-${String(num).padStart(3, '0')}.json`;
   const res = await fetch(`./data/challenges/${file}`);
@@ -257,18 +410,17 @@ async function openChallenge(id, mode = 'practice') {
         state.view = 'feedback';
         history.replaceState(null, '', `#/reto/${id}/feedback`);
         window.scrollTo({ top: 0, behavior: 'auto' });
-        render();
+        renderContent();
         return;
       }
     }
 
-    // Practice mode: restore any draft answers for this challenge (no spoilers!)
     state.answers = loadDraftAnswers(id);
     state.lastResult = null;
     state.view = 'practice';
     history.replaceState(null, '', `#/reto/${id}`);
     window.scrollTo({ top: 0, behavior: 'auto' });
-    render();
+    renderContent();
   } catch (e) {
     showToast(e.message || 'Error al cargar el reto');
   }
@@ -277,10 +429,12 @@ async function openChallenge(id, mode = 'practice') {
 function goHome() {
   state.view = 'home';
   state.currentChallenge = null;
+  state.answers = {};
+  state.lastResult = null;
   state.copyFallbackText = '';
   history.replaceState(null, '', '#/');
   window.scrollTo({ top: 0, behavior: 'auto' });
-  render();
+  renderContent();
 }
 
 function computeResult(challenge, answers, completedAt, acceptedAlternatives = null) {
@@ -316,21 +470,21 @@ async function handleRoute() {
     await openChallenge(Number(prMatch[1]), 'practice');
   } else {
     state.view = 'home';
-    render();
+    renderContent();
   }
 }
 
 /* ==========================================================================
-   Rendering: Header, Home, Practice, Feedback, Modal
+   Rendering: Header, Home, Practice, Feedback
    ========================================================================== */
 
 function renderHeader() {
   const user = getUser();
-  const syncLabel = user
-    ? (user.displayName.split(' ')[0] || 'Sincronizado')
-    : isFirebaseConfigured
-      ? 'Conectar'
-      : 'Local';
+  const syncState = getSyncState();
+  const syncLabel = getUserChipLabel(user);
+  const chipTitle = user
+    ? `Cuenta: ${user.email || user.displayName} (${syncState.syncStatus === 'error' ? 'error de sincronización' : 'Cloud Firestore'})`
+    : 'Modo Local — toca para iniciar sesión o gestionar respaldos';
 
   return `
     <header class="topbar">
@@ -343,7 +497,13 @@ function renderHeader() {
           </span>
         </button>
         <div class="topbar-actions">
-          <button class="sync-chip" id="btn-open-sync" type="button" aria-label="Estado de guardado y sincronización">
+          <button
+            class="sync-chip"
+            id="btn-open-sync"
+            type="button"
+            aria-label="${escapeHtml(chipTitle)}"
+            title="${escapeHtml(chipTitle)}"
+          >
             <span class="sync-dot ${user ? 'online' : ''}"></span>
             <span class="sync-label">${escapeHtml(syncLabel)}</span>
           </button>
@@ -352,7 +512,7 @@ function renderHeader() {
             id="btn-open-reset-zero"
             type="button"
             aria-label="Resetear todos los ejercicios a cero"
-            title="Resetear todo desde cero (empezar en el reto 1)"
+            title="Resetear todo desde cero (0 de 181)"
           >
             ${icons.refresh}
             <span>Resetear</span>
@@ -480,8 +640,8 @@ function renderHome() {
                       <span class="completed-bridge-main">
                         <span class="completed-bridge-icon" aria-hidden="true">${icons.check}</span>
                         <span>${count === 1
-                          ? `Reto ${fromId} ya completado con constancia`
-                          : `Retos ${fromId} al ${toId} ya completados con constancia (${count})`}</span>
+                          ? `Reto ${fromId} ya completado`
+                          : `Retos ${fromId} al ${toId} ya completados (${count})`}</span>
                       </span>
                       <span class="completed-bridge-action">Ver completados →</span>
                     </button>
@@ -542,7 +702,7 @@ function renderChallengeItem(item, nextId) {
     badge = `<span class="status-badge errors tabular">${rec.score}/${rec.total}</span>`;
   }
 
-  const dateText = rec?.completedAt ? formatDate(rec.completedAt) : (rec?.fromInitialHistory && done ? 'Historial inicial' : '');
+  const dateText = rec?.completedAt ? formatDate(rec.completedAt) : '';
 
   return `
     <button class="${itemClass}" type="button" data-open-reto="${item.id}" id="reto-card-${item.id}">
@@ -576,7 +736,11 @@ function renderArticleWithGaps(challenge, mode = 'practice') {
         if (mode === 'practice') {
           if (chosen) cls += ' answered';
         } else {
-          const isOk = q && chosen === q.key;
+          const rec = getRecord(challenge.id);
+          const isOk =
+            q &&
+            (chosen === q.key ||
+              Boolean(rec?.acceptedAlternatives && rec.acceptedAlternatives[numStr] === chosen));
           cls += isOk ? ' result-ok' : ' result-err';
         }
 
@@ -709,7 +873,8 @@ function renderOptionRow(q) {
 
 function renderFeedback() {
   const ch = state.currentChallenge;
-  const res = state.lastResult || computeResult(ch, state.answers);
+  const rec = getRecord(ch.id);
+  const res = state.lastResult || computeResult(ch, state.answers, rec?.completedAt, rec?.acceptedAlternatives || null);
   const errorsCount = res.total - res.score;
   const nextItem = state.index.find((i) => i.id > ch.id && !isCompleted(i.id)) || getNextPendingItem();
 
@@ -863,6 +1028,7 @@ function renderFeedbackCard({ question: q, userChoice, isCorrect }) {
   const keyWord = q.options[keyIdx];
   const userIdx = userChoice ? LETTERS.indexOf(userChoice) : -1;
   const userWord = userIdx >= 0 ? q.options[userIdx] : 'Sin responder';
+  const acceptedAlt = isCorrect && userChoice && userChoice !== q.key;
 
   return `
     <details class="fb-card ${isCorrect ? 'is-ok' : 'is-err'}" id="fb-card-${q.number}" ${isCorrect ? '' : 'open'}>
@@ -874,7 +1040,9 @@ function renderFeedbackCard({ question: q, userChoice, isCorrect }) {
           <div class="fb-summary-top">
             <span class="fb-qnum tabular">${q.number}.</span>
             ${isCorrect
-              ? `<span class="fb-correct-word">${q.key} — ${escapeHtml(keyWord)}</span>`
+              ? acceptedAlt
+                ? `<span class="fb-correct-word">${userChoice} — ${escapeHtml(userWord)}</span> <span class="fb-opt-tag key">Aceptada</span>`
+                : `<span class="fb-correct-word">${q.key} — ${escapeHtml(keyWord)}</span>`
               : `<span class="fb-wrong-word">${userChoice ? `${userChoice} — ${escapeHtml(userWord)}` : 'Sin responder'}</span>
                  <span style="color:var(--ink-muted)">→</span>
                  <span class="fb-correct-word">${q.key} — ${escapeHtml(keyWord)}</span>`
@@ -898,6 +1066,7 @@ function renderFeedbackCard({ question: q, userChoice, isCorrect }) {
           ${LETTERS.map((letter, idx) => {
             const isKey = letter === q.key;
             const isUserWrong = !isCorrect && letter === userChoice;
+            const isAltAccepted = acceptedAlt && letter === userChoice;
             const word = q.options[idx];
             const sent = q.sentences?.[idx] || null;
             const exp = q.explanations[idx] || '';
@@ -905,10 +1074,11 @@ function renderFeedbackCard({ question: q, userChoice, isCorrect }) {
 
             if (!usage) {
               return `
-                <div class="fb-opt-item ${isKey ? 'opt-key' : isUserWrong ? 'opt-user-wrong' : ''}">
+                <div class="fb-opt-item ${isKey || isAltAccepted ? 'opt-key' : isUserWrong ? 'opt-user-wrong' : ''}">
                   <div class="fb-opt-head">
                     <span>${letter} — ${escapeHtml(word)}</span>
                     ${isKey ? `<span class="fb-opt-tag key">Correcta</span>` : ''}
+                    ${isAltAccepted ? `<span class="fb-opt-tag key">Alternativa aceptada</span>` : ''}
                     ${isUserWrong ? `<span class="fb-opt-tag yours">Tu elección</span>` : ''}
                   </div>
                   ${sent ? `<p class="fb-opt-sentence" lang="en">«${escapeHtml(sent)}»</p>` : ''}
@@ -918,10 +1088,11 @@ function renderFeedbackCard({ question: q, userChoice, isCorrect }) {
             }
 
             return `
-              <details class="fb-opt-item fb-opt-expandable ${isUserWrong ? 'opt-user-wrong' : ''}" data-opt-usage="${q.number}-${letter}">
+              <details class="fb-opt-item fb-opt-expandable ${isAltAccepted ? 'opt-key' : isUserWrong ? 'opt-user-wrong' : ''}" data-opt-usage="${q.number}-${letter}">
                 <summary class="fb-opt-summary">
                   <div class="fb-opt-head">
                     <span>${letter} — ${escapeHtml(word)}</span>
+                    ${isAltAccepted ? `<span class="fb-opt-tag key">Alternativa aceptada</span>` : ''}
                     ${isUserWrong ? `<span class="fb-opt-tag yours">Tu elección</span>` : ''}
                   </div>
                   ${sent ? `<p class="fb-opt-sentence" lang="en">«${escapeHtml(sent)}»</p>` : ''}
@@ -948,119 +1119,835 @@ function renderFeedbackCard({ question: q, userChoice, isCorrect }) {
   `;
 }
 
-function renderSyncModal() {
-  if (!state.modalOpen) return '';
+/* ==========================================================================
+   Native <dialog> Modals (Account / Auth, Reset Confirm, Guest Merge)
+   ========================================================================== */
+
+function ensureModalDialogs() {
+  if (!modalRootEl) return;
+  if (!accountDialogEl) {
+    accountDialogEl = document.createElement('dialog');
+    accountDialogEl.id = 'account-dialog';
+    accountDialogEl.className = 'modal-dialog';
+    accountDialogEl.setAttribute('closedby', 'any');
+    accountDialogEl.setAttribute('aria-labelledby', 'account-dialog-title');
+    attachClosedByFallback(accountDialogEl);
+    accountDialogEl.addEventListener('close', () => {
+      accountDialogEl.returnValue = '';
+      if (activeDialogType === 'account') activeDialogType = null;
+      state.authMessage = null;
+    });
+    modalRootEl.appendChild(accountDialogEl);
+  }
+  if (!resetDialogEl) {
+    resetDialogEl = document.createElement('dialog');
+    resetDialogEl.id = 'reset-dialog';
+    resetDialogEl.className = 'modal-dialog';
+    resetDialogEl.setAttribute('closedby', 'any');
+    resetDialogEl.setAttribute('aria-labelledby', 'reset-dialog-title');
+    attachClosedByFallback(resetDialogEl);
+    resetDialogEl.addEventListener('close', () => {
+      resetDialogEl.returnValue = '';
+      if (activeDialogType === 'reset') activeDialogType = null;
+    });
+    modalRootEl.appendChild(resetDialogEl);
+  }
+  if (!mergeDialogEl) {
+    mergeDialogEl = document.createElement('dialog');
+    mergeDialogEl.id = 'merge-dialog';
+    mergeDialogEl.className = 'modal-dialog';
+    mergeDialogEl.setAttribute('closedby', 'none');
+    mergeDialogEl.setAttribute('aria-labelledby', 'merge-dialog-title');
+    mergeDialogEl.addEventListener('cancel', (e) => {
+      e.preventDefault();
+    });
+    mergeDialogEl.addEventListener('close', () => {
+      mergeDialogEl.returnValue = '';
+      if (activeDialogType === 'merge') activeDialogType = null;
+    });
+    modalRootEl.appendChild(mergeDialogEl);
+  }
+}
+
+function renderAuthAlertHtml() {
+  if (!state.authMessage) return '';
+  const isErr = state.authMessage.type === 'error';
+  const openBrowserLink = state.authMessage.showOpenInBrowser
+    ? `<div style="margin-top:6px"><a href="${escapeHtml(window.location.href)}" target="_blank" rel="noopener noreferrer">Abrir en una pestaña nueva para iniciar sesión</a></div>`
+    : '';
+  return `
+    <div class="auth-alert ${isErr ? 'is-error' : 'is-success'}" role="${isErr ? 'alert' : 'status'}">
+      ${isErr ? icons.alertCircle : icons.check}
+      <div>
+        <span>${escapeHtml(state.authMessage.text)}</span>
+        ${openBrowserLink}
+      </div>
+    </div>
+  `;
+}
+
+function renderBackupSectionHtml(stats, user) {
+  return `
+    <div class="modal-subsection">
+      <h3 class="modal-subsection-title">Respaldo y datos</h3>
+      <p class="modal-helper-text">
+        ${user
+          ? 'Al importar un archivo JSON, tus retos se combinan y se guardan en Cloud Firestore.'
+          : 'Exporta o importa tus retos en cualquier momento. Sin sesión, el respaldo se guarda solo en este dispositivo.'}
+      </p>
+      <div class="modal-actions">
+        <button class="btn btn-secondary btn-block" type="button" id="btn-export-progress">
+          ${icons.download} Exportar respaldo (.json)
+        </button>
+        <label class="btn btn-secondary btn-block" style="cursor:pointer" for="input-import-progress">
+          ${icons.upload} Importar respaldo (.json)
+          <input type="file" accept="application/json,.json" id="input-import-progress" class="sr-only" />
+        </label>
+        <button class="btn btn-ghost btn-block" type="button" id="btn-modal-reset-zero" style="color:var(--err);margin-top:2px">
+          ${icons.refresh} Resetear todo a cero (0 de ${stats.total || 181})
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderAccountDialog(force = false) {
+  if (!accountDialogEl) return;
   const user = getUser();
   const stats = getStats();
+  const syncState = getSyncState();
 
-  return `
-    <div class="modal-backdrop" id="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sync-modal-title">
+  const renderKey = JSON.stringify({
+    uid: user?.uid || null,
+    name: user?.displayName || '',
+    email: user?.email || '',
+    syncStatus: syncState.syncStatus,
+    syncError: syncState.syncError,
+    completed: stats.completed,
+    tab: state.authTab,
+    busy: state.authBusy,
+    msg: state.authMessage,
+    pw: state.showPassword,
+    fb: isFirebaseConfigured,
+  });
+
+  if (!force && renderKey === lastRenderedAccountKey) return;
+  lastRenderedAccountKey = renderKey;
+
+  if (user) {
+    const statusPillClass =
+      syncState.syncStatus === 'error' ? 'err' : syncState.syncStatus === 'synced' ? 'ok' : '';
+    const statusPillText =
+      syncState.syncStatus === 'syncing'
+        ? 'Sincronizando…'
+        : syncState.syncStatus === 'error'
+          ? 'Error de sincronización'
+          : 'Cloud Firestore sincronizado';
+
+    accountDialogEl.innerHTML = `
       <div class="modal-panel">
         <div class="modal-head">
-          <h2 class="modal-title" id="sync-modal-title">Progreso y sincronización</h2>
-          <button class="icon-btn" type="button" id="btn-close-modal" aria-label="Cerrar">${icons.x}</button>
+          <h1 class="modal-title" id="account-dialog-title">Mi cuenta</h1>
+          <button class="icon-btn" type="button" id="btn-close-account" aria-label="Cerrar">${icons.x}</button>
         </div>
 
-        ${isFirebaseConfigured ? `
-          <div class="modal-section">
-            ${user ? `
-              <strong>Sesión iniciada:</strong> ${escapeHtml(user.displayName)}<br />
-              <span style="font-size:0.8rem">${escapeHtml(user.email)}</span><br />
-              <span style="display:inline-block;margin-top:6px">Tu progreso (${stats.completed}/${stats.total}) se sincroniza automáticamente con Cloud Firestore y también se guarda localmente.</span>
-            ` : `
-              <strong>Modo local activo (${stats.completed}/${stats.total} retos).</strong><br />
-              Inicia sesión con Google para respaldar y sincronizar tu progreso en la nube con Cloud Firestore.
-            `}
+        <div class="account-summary-card">
+          <div class="account-avatar" aria-hidden="true">
+            ${user.photoURL
+              ? `<img src="${escapeHtml(user.photoURL)}" alt="" referrerpolicy="no-referrer" />`
+              : escapeHtml(getUserInitials(user))}
           </div>
-          <div class="modal-actions" style="margin-bottom:14px">
-            ${user
-              ? `<button class="btn btn-secondary btn-block" type="button" id="btn-signout">Cerrar sesión</button>`
-              : `<button class="btn btn-primary btn-block" type="button" id="btn-signin-google">Iniciar sesión con Google</button>`
-            }
+          <div class="account-info">
+            <p class="account-name">${escapeHtml(user.displayName)}</p>
+            <p class="account-email">${escapeHtml(user.email)}</p>
+            <span class="sync-status-pill ${statusPillClass}">
+              ${icons.shieldCheck} ${statusPillText}
+            </span>
           </div>
-        ` : `
-          <div class="modal-section">
-            <strong>Guardado local activo (${stats.completed}/${stats.total} retos).</strong><br />
-            Tus puntajes, respuestas y fechas se guardan automáticamente en este dispositivo con <code>localStorage</code>.<br /><br />
-            El soporte de <strong>Google Sign-In + Cloud Firestore</strong> está integrado y listo para activarse al conectar tu proyecto de Firebase o desplegar con Antigravity Apps.
+        </div>
+
+        ${syncState.syncError ? `
+          <div class="auth-alert is-error" role="alert">
+            ${icons.alertCircle}
+            <span>${escapeHtml(syncState.syncError)}</span>
           </div>
-        `}
+        ` : ''}
+
+        <div class="modal-section status-row">
+          <span>Progreso de esta cuenta</span>
+          <strong class="tabular">${stats.completed} de ${stats.total}</strong>
+        </div>
 
         <div class="modal-actions">
-          <button class="btn btn-secondary btn-block" type="button" id="btn-export-progress">
-            ${icons.download} Exportar respaldo (JSON)
-          </button>
-          <label class="btn btn-secondary btn-block" style="cursor:pointer">
-            ${icons.upload} Importar respaldo (JSON)
-            <input type="file" accept="application/json,.json" id="input-import-progress" class="sr-only" />
-          </label>
-          <button class="btn btn-ghost btn-block" type="button" id="btn-modal-reset-zero" style="color:var(--err);margin-top:4px">
-            ${icons.refresh} Resetear todo desde cero (0 de 181)
-          </button>
-          <button class="btn btn-ghost btn-block" type="button" id="btn-reset-initial">
-            ${icons.refresh} Restaurar constancia precargada (retos 2–16)
+          <button class="btn btn-secondary btn-block" type="button" id="btn-signout" ${state.authBusy ? 'disabled' : ''}>
+            ${icons.logOut} ${state.authBusy ? 'Cerrando sesión…' : 'Cerrar sesión'}
           </button>
         </div>
-      </div>
-    </div>
-  `;
-}
 
-function renderResetConfirmModal() {
-  if (!state.resetConfirmOpen) return '';
-  return `
-    <div class="modal-backdrop" id="reset-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="reset-modal-title">
-      <div class="modal-panel">
-        <div class="modal-head">
-          <h2 class="modal-title" id="reset-modal-title">¿Empezar desde cero?</h2>
-          <button class="icon-btn" type="button" id="btn-close-reset-modal" aria-label="Cerrar">${icons.x}</button>
+        ${renderBackupSectionHtml(stats, user)}
+      </div>
+    `;
+    bindAccountDialogEvents();
+    return;
+  }
+
+  const embeddedHint = isEmbeddedFrame()
+    ? `<div class="auth-alert" role="note" style="background:var(--warn-soft);border-color:var(--warn-border);color:var(--warn)">
+        ${icons.alertCircle}
+        <div>
+          Si el inicio de sesión con Google se bloquea en una vista previa incrustada, <a href="${escapeHtml(window.location.href)}" target="_blank" rel="noopener noreferrer">abre la app en una pestaña nueva</a>.
         </div>
+      </div>`
+    : '';
+
+  let formHtml = '';
+  if (state.authTab === 'login') {
+    formHtml = `
+      <form class="auth-form" id="form-login" novalidate>
+        <div class="auth-field">
+          <label class="auth-label" for="login-email">Correo electrónico</label>
+          <input
+            class="auth-input"
+            type="email"
+            id="login-email"
+            name="email"
+            autocomplete="username"
+            spellcheck="false"
+            enterkeyhint="next"
+            required
+            placeholder="tu@correo.com"
+            data-error="login-email-err"
+            autofocus
+          />
+          <span class="auth-field-error" id="login-email-err">Ingresa un correo electrónico válido (ejemplo: nombre@correo.com).</span>
+        </div>
+
+        <div class="auth-field">
+          <label class="auth-label" for="login-password">Contraseña</label>
+          <div class="auth-input-wrap">
+            <input
+              class="auth-input"
+              type="${state.showPassword ? 'text' : 'password'}"
+              id="login-password"
+              name="password"
+              autocomplete="current-password"
+              enterkeyhint="done"
+              required
+              minlength="6"
+              placeholder="Tu contraseña"
+              data-error="login-pw-err"
+            />
+            <button
+              type="button"
+              class="pw-toggle-btn"
+              data-toggle-pw
+              aria-label="${state.showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}"
+              aria-pressed="${state.showPassword}"
+            >
+              ${state.showPassword ? icons.eyeOff : icons.eye}
+            </button>
+          </div>
+          <span class="auth-field-error" id="login-pw-err">Ingresa tu contraseña (mínimo 6 caracteres).</span>
+        </div>
+
+        <div class="auth-links-row">
+          <button type="button" class="auth-link-btn" id="btn-go-forgot">¿Olvidaste tu contraseña?</button>
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block" id="btn-submit-login" ${state.authBusy ? 'disabled' : ''}>
+          ${state.authBusy ? 'Iniciando sesión…' : 'Iniciar sesión'}
+        </button>
+      </form>
+    `;
+  } else if (state.authTab === 'signup') {
+    formHtml = `
+      <form class="auth-form" id="form-signup" novalidate>
+        <div class="auth-field">
+          <label class="auth-label" for="signup-name">Nombre (opcional)</label>
+          <input
+            class="auth-input"
+            type="text"
+            id="signup-name"
+            name="fullname"
+            autocomplete="name"
+            enterkeyhint="next"
+            maxlength="60"
+            placeholder="Tu nombre"
+          />
+        </div>
+
+        <div class="auth-field">
+          <label class="auth-label" for="signup-email">Correo electrónico</label>
+          <input
+            class="auth-input"
+            type="email"
+            id="signup-email"
+            name="email"
+            autocomplete="username"
+            spellcheck="false"
+            enterkeyhint="next"
+            required
+            placeholder="tu@correo.com"
+            data-error="signup-email-err"
+            autofocus
+          />
+          <span class="auth-field-error" id="signup-email-err">Ingresa un correo electrónico válido (ejemplo: nombre@correo.com).</span>
+        </div>
+
+        <div class="auth-field">
+          <label class="auth-label" for="signup-password">Contraseña nueva</label>
+          <span class="auth-hint" id="signup-pw-hint">Mínimo 6 caracteres.</span>
+          <div class="auth-input-wrap">
+            <input
+              class="auth-input"
+              type="${state.showPassword ? 'text' : 'password'}"
+              id="signup-password"
+              name="new-password"
+              autocomplete="new-password"
+              enterkeyhint="done"
+              required
+              minlength="6"
+              aria-describedby="signup-pw-hint"
+              placeholder="Crea una contraseña segura"
+              data-error="signup-pw-err"
+            />
+            <button
+              type="button"
+              class="pw-toggle-btn"
+              data-toggle-pw
+              aria-label="${state.showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}"
+              aria-pressed="${state.showPassword}"
+            >
+              ${state.showPassword ? icons.eyeOff : icons.eye}
+            </button>
+          </div>
+          <span class="auth-field-error" id="signup-pw-err">La contraseña debe tener al menos 6 caracteres.</span>
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block" id="btn-submit-signup" ${state.authBusy ? 'disabled' : ''}>
+          ${state.authBusy ? 'Creando cuenta…' : 'Crear cuenta'}
+        </button>
+      </form>
+    `;
+  } else {
+    formHtml = `
+      <form class="auth-form" id="form-forgot" novalidate>
+        <p class="modal-helper-text" style="margin:0">
+          Escribe el correo de tu cuenta y te enviaremos un enlace para restablecer tu contraseña.
+        </p>
+        <div class="auth-field">
+          <label class="auth-label" for="forgot-email">Correo electrónico</label>
+          <input
+            class="auth-input"
+            type="email"
+            id="forgot-email"
+            name="email"
+            autocomplete="username"
+            spellcheck="false"
+            enterkeyhint="done"
+            required
+            placeholder="tu@correo.com"
+            data-error="forgot-email-err"
+            autofocus
+          />
+          <span class="auth-field-error" id="forgot-email-err">Ingresa un correo electrónico válido.</span>
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block" id="btn-submit-forgot" ${state.authBusy ? 'disabled' : ''}>
+          ${state.authBusy ? 'Enviando enlace…' : 'Enviar enlace de recuperación'}
+        </button>
+
+        <button type="button" class="btn btn-ghost btn-block" id="btn-back-login">
+          ${icons.arrowLeft} Volver a iniciar sesión
+        </button>
+      </form>
+    `;
+  }
+
+  accountDialogEl.innerHTML = `
+    <div class="modal-panel">
+      <div class="modal-head">
+        <h1 class="modal-title" id="account-dialog-title">
+          ${state.authTab === 'forgot' ? 'Recuperar contraseña' : 'Cuenta y respaldos'}
+        </h1>
+        <button class="icon-btn" type="button" id="btn-close-account" aria-label="Cerrar">${icons.x}</button>
+      </div>
+
+      <div class="modal-section status-row">
+        <span>Modo Local activo</span>
+        <strong class="tabular">${stats.completed} de ${stats.total}</strong>
+      </div>
+
+      ${isFirebaseConfigured ? `
+        ${state.authTab !== 'forgot' ? `
+          <div class="auth-tabs" role="tablist" aria-label="Opciones de acceso">
+            <button
+              type="button"
+              class="auth-tab"
+              role="tab"
+              id="tab-auth-login"
+              aria-selected="${state.authTab === 'login'}"
+              data-auth-tab="login"
+            >
+              Iniciar sesión
+            </button>
+            <button
+              type="button"
+              class="auth-tab"
+              role="tab"
+              id="tab-auth-signup"
+              aria-selected="${state.authTab === 'signup'}"
+              data-auth-tab="signup"
+            >
+              Crear cuenta
+            </button>
+          </div>
+        ` : ''}
+
+        ${renderAuthAlertHtml()}
+        ${embeddedHint}
+        ${formHtml}
+
+        ${state.authTab !== 'forgot' ? `
+          <div class="auth-divider"><span>o bien</span></div>
+          <button
+            type="button"
+            class="btn btn-google btn-block"
+            id="btn-signin-google"
+            ${state.authBusy ? 'disabled' : ''}
+          >
+            ${icons.google} <span>Continuar con Google</span>
+          </button>
+        ` : ''}
+      ` : `
         <div class="modal-section">
-          Se borrarán <strong>todos los ejercicios completados</strong> —incluyendo los 15 retos precargados— y cualquier borrador en curso.<br /><br />
-          Tu marcador quedará en <strong>0 de 181 completados</strong> para comenzar limpio desde el <strong>Reto 1</strong>.
+          El acceso en la nube no está configurado en este despliegue. Puedes continuar en modo <strong>Local</strong> y respaldar tu progreso con JSON.
         </div>
-        <div class="modal-actions">
-          <button class="btn btn-danger btn-block" type="button" id="btn-confirm-reset-zero">
-            ${icons.refresh} Sí, resetear todo a cero
-          </button>
-          <button class="btn btn-secondary btn-block" type="button" id="btn-cancel-reset-zero">
-            Cancelar
-          </button>
-        </div>
+      `}
+
+      ${renderBackupSectionHtml(stats, null)}
+    </div>
+  `;
+
+  bindAccountDialogEvents();
+}
+
+function renderResetDialog() {
+  if (!resetDialogEl) return;
+  const user = getUser();
+  const stats = getStats();
+  resetDialogEl.innerHTML = `
+    <div class="modal-panel">
+      <div class="modal-head">
+        <h1 class="modal-title" id="reset-dialog-title">¿Empezar desde cero?</h1>
+        <button class="icon-btn" type="button" id="btn-close-reset-modal" aria-label="Cerrar">${icons.x}</button>
+      </div>
+      <div class="modal-section">
+        ${user
+          ? `Se borrarán <strong>todos los ejercicios completados (${stats.completed})</strong> y borradores tanto en este dispositivo como en tu cuenta de <strong>Cloud Firestore</strong> (${escapeHtml(user.email)}).`
+          : `Se borrarán <strong>todos los ejercicios completados (${stats.completed})</strong> y borradores guardados localmente en este dispositivo.`
+        }
+        <br /><br />
+        Tu marcador quedará en <strong>0 de ${stats.total || 181} completados</strong> para empezar limpio desde el <strong>Reto 1</strong>.
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-secondary btn-block" type="button" id="btn-cancel-reset-zero" autofocus>
+          Cancelar
+        </button>
+        <button class="btn btn-danger btn-block" type="button" id="btn-confirm-reset-zero">
+          ${icons.refresh} Sí, resetear todo a cero
+        </button>
       </div>
     </div>
   `;
+
+  document.getElementById('btn-close-reset-modal')?.addEventListener('click', () => resetDialogEl.close());
+  document.getElementById('btn-cancel-reset-zero')?.addEventListener('click', () => resetDialogEl.close());
+  document.getElementById('btn-confirm-reset-zero')?.addEventListener('click', async () => {
+    const res = await resetAllProgressToZero();
+    resetDialogEl.close();
+    state.answers = {};
+    state.lastResult = null;
+    state.copyFallbackText = '';
+    state.filter = 'pending';
+    state.visibleCount = PAGE_SIZE;
+    state.view = 'home';
+    state.currentChallenge = null;
+    history.replaceState(null, '', '#/');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    renderContent();
+    showToast(
+      user
+        ? res.syncedToCloud
+          ? 'Progreso borrado en local y en Cloud Firestore (0 de 181)'
+          : 'Borrado localmente; revisa tu conexión para limpiar Firestore'
+        : 'Todo reseteado: 0 de 181 completados'
+    );
+  });
 }
 
-function render() {
-  if (state.loadingData) {
-    appEl.innerHTML = `
-      <div class="app-shell">
-        ${renderHeader()}
-        <main class="main">
-          <div class="loading-wrap">
-            <div class="spinner" aria-hidden="true"></div>
-            <p>Cargando los 181 retos de EXAVER 2…</p>
-          </div>
-        </main>
+function renderMergeDialog(count) {
+  if (!mergeDialogEl) return;
+  const user = getUser();
+  mergeDialogEl.innerHTML = `
+    <div class="modal-panel">
+      <div class="modal-head">
+        <h1 class="modal-title" id="merge-dialog-title">Tienes progreso local guardado</h1>
       </div>
+      <div class="modal-section">
+        Detectamos <strong>${count} ${count === 1 ? 'reto completado' : 'retos completados'}</strong> en modo Local antes de iniciar sesión como <strong>${escapeHtml(user?.email || user?.displayName || 'tu cuenta')}</strong>.<br /><br />
+        Para no sobrescribir tus datos en la nube sin tu permiso, elige cómo continuar:
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-primary btn-block" type="button" id="btn-merge-combine">
+          Combinar con mi cuenta en la nube
+        </button>
+        <button class="btn btn-secondary btn-block" type="button" id="btn-merge-separate" autofocus>
+          Mantener separados (usar solo mi cuenta)
+        </button>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('btn-merge-combine')?.addEventListener('click', async () => {
+    const res = await resolveGuestMerge('merge');
+    mergeDialogEl.close();
+    renderContent();
+    showToast(
+      res.syncedToCloud
+        ? `Progreso combinado y guardado en la nube (${res.mergedCount} retos)`
+        : 'Progreso combinado localmente; revisa tu conexión para sincronizar'
+    );
+  });
+  document.getElementById('btn-merge-separate')?.addEventListener('click', async () => {
+    await resolveGuestMerge('keep-separate');
+    mergeDialogEl.close();
+    renderContent();
+    showToast('Se cargó únicamente el progreso de tu cuenta');
+  });
+}
+
+function openAccountDialog(defaultTab = null) {
+  ensureModalDialogs();
+  if (resetDialogEl?.open) resetDialogEl.close();
+  if (defaultTab) state.authTab = defaultTab;
+  state.authMessage = null;
+  renderAccountDialog(true);
+  if (!accountDialogEl.open) {
+    accountDialogEl.showModal();
+  }
+  activeDialogType = 'account';
+}
+
+function openResetDialog() {
+  ensureModalDialogs();
+  if (accountDialogEl?.open) accountDialogEl.close();
+  renderResetDialog();
+  if (!resetDialogEl.open) {
+    resetDialogEl.showModal();
+  }
+  activeDialogType = 'reset';
+}
+
+function maybeOpenMergeDialog() {
+  const { pendingGuestMerge } = getSyncState();
+  if (!pendingGuestMerge || !getUser()) return;
+  ensureModalDialogs();
+  if (accountDialogEl?.open) accountDialogEl.close();
+  if (resetDialogEl?.open) resetDialogEl.close();
+  renderMergeDialog(pendingGuestMerge.count);
+  if (!mergeDialogEl.open) {
+    mergeDialogEl.showModal();
+  }
+  activeDialogType = 'merge';
+}
+
+function preserveInputsAndRenderAuth(prevFormValues) {
+  renderAccountDialog(true);
+  if (prevFormValues.email !== undefined) {
+    const emailEl = accountDialogEl.querySelector('input[type="email"]');
+    if (emailEl) emailEl.value = prevFormValues.email;
+  }
+  if (prevFormValues.name !== undefined) {
+    const nameEl = accountDialogEl.querySelector('#signup-name');
+    if (nameEl) nameEl.value = prevFormValues.name;
+  }
+  if (prevFormValues.password !== undefined) {
+    const pwEl = accountDialogEl.querySelector('input[name="password"], input[name="new-password"]');
+    if (pwEl) pwEl.value = prevFormValues.password;
+  }
+}
+
+function captureAuthFormValues() {
+  const emailEl = accountDialogEl?.querySelector('input[type="email"]');
+  const nameEl = accountDialogEl?.querySelector('#signup-name');
+  const pwEl = accountDialogEl?.querySelector('input[name="password"], input[name="new-password"]');
+  return {
+    email: emailEl ? emailEl.value : undefined,
+    name: nameEl ? nameEl.value : undefined,
+    password: pwEl ? pwEl.value : undefined,
+  };
+}
+
+function bindAccountDialogEvents() {
+  if (!accountDialogEl) return;
+
+  accountDialogEl.querySelector('#btn-close-account')?.addEventListener('click', () => {
+    accountDialogEl.close();
+  });
+
+  accountDialogEl.querySelectorAll('[data-auth-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.authTab;
+      if (state.authTab === next) return;
+      const saved = captureAuthFormValues();
+      state.authTab = next;
+      state.authMessage = null;
+      preserveInputsAndRenderAuth({ email: saved.email });
+    });
+  });
+
+  accountDialogEl.querySelector('#btn-go-forgot')?.addEventListener('click', () => {
+    const saved = captureAuthFormValues();
+    state.authTab = 'forgot';
+    state.authMessage = null;
+    preserveInputsAndRenderAuth({ email: saved.email });
+  });
+
+  accountDialogEl.querySelector('#btn-back-login')?.addEventListener('click', () => {
+    const saved = captureAuthFormValues();
+    state.authTab = 'login';
+    state.authMessage = null;
+    preserveInputsAndRenderAuth({ email: saved.email });
+  });
+
+  accountDialogEl.querySelectorAll('[data-toggle-pw]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const saved = captureAuthFormValues();
+      state.showPassword = !state.showPassword;
+      preserveInputsAndRenderAuth(saved);
+    });
+  });
+
+  const loginForm = accountDialogEl.querySelector('#form-login');
+  if (loginForm) {
+    initFormValidationA11y(loginForm);
+    loginForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!loginForm.reportValidity()) return;
+      const email = loginForm.email.value;
+      const password = loginForm.password.value;
+      state.authBusy = true;
+      state.authMessage = null;
+      preserveInputsAndRenderAuth({ email, password });
+      try {
+        await signInWithEmail(email, password);
+        state.authBusy = false;
+        state.authMessage = null;
+        showToast('Sesión iniciada');
+        renderAccountDialog(true);
+        renderContent();
+      } catch (err) {
+        state.authBusy = false;
+        state.authMessage = { type: 'error', text: mapAuthError(err) };
+        preserveInputsAndRenderAuth({ email });
+      }
+    });
+  }
+
+  const signupForm = accountDialogEl.querySelector('#form-signup');
+  if (signupForm) {
+    initFormValidationA11y(signupForm);
+    signupForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!signupForm.reportValidity()) return;
+      const name = signupForm.fullname.value;
+      const email = signupForm.email.value;
+      const password = signupForm['new-password'].value;
+      state.authBusy = true;
+      state.authMessage = null;
+      preserveInputsAndRenderAuth({ name, email, password });
+      try {
+        await signUpWithEmail(email, password, name);
+        state.authBusy = false;
+        state.authMessage = null;
+        showToast('Cuenta creada e iniciada');
+        renderAccountDialog(true);
+        renderContent();
+      } catch (err) {
+        state.authBusy = false;
+        state.authMessage = { type: 'error', text: mapAuthError(err) };
+        preserveInputsAndRenderAuth({ name, email });
+      }
+    });
+  }
+
+  const forgotForm = accountDialogEl.querySelector('#form-forgot');
+  if (forgotForm) {
+    initFormValidationA11y(forgotForm);
+    forgotForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!forgotForm.reportValidity()) return;
+      const email = forgotForm.email.value;
+      state.authBusy = true;
+      state.authMessage = null;
+      preserveInputsAndRenderAuth({ email });
+      try {
+        await requestPasswordReset(email);
+        state.authBusy = false;
+        state.authMessage = {
+          type: 'success',
+          text: `Listo: si existe una cuenta con ${email.trim()}, recibirás un enlace para restablecer tu contraseña. Revisa también tu carpeta de spam.`,
+        };
+        preserveInputsAndRenderAuth({ email });
+      } catch (err) {
+        state.authBusy = false;
+        state.authMessage = { type: 'error', text: mapAuthError(err) };
+        preserveInputsAndRenderAuth({ email });
+      }
+    });
+  }
+
+  accountDialogEl.querySelector('#btn-signin-google')?.addEventListener('click', async () => {
+    const saved = captureAuthFormValues();
+    state.authBusy = true;
+    state.authMessage = null;
+    preserveInputsAndRenderAuth(saved);
+    try {
+      await signInWithGoogle();
+      state.authBusy = false;
+      state.authMessage = null;
+      showToast('Sesión iniciada con Google');
+      renderAccountDialog(true);
+      renderContent();
+    } catch (err) {
+      const code = err?.code || '';
+      const showOpenInBrowser =
+        code === 'auth/popup-blocked' ||
+        code === 'auth/popup-closed-by-user' ||
+        code === 'auth/cancelled-popup-request' ||
+        code === 'auth/unauthorized-domain';
+      state.authBusy = false;
+      state.authMessage = {
+        type: 'error',
+        text: mapAuthError(err),
+        showOpenInBrowser,
+      };
+      preserveInputsAndRenderAuth(saved);
+    }
+  });
+
+  accountDialogEl.querySelector('#btn-signout')?.addEventListener('click', async () => {
+    state.authBusy = true;
+    renderAccountDialog(true);
+    try {
+      await signOutUser();
+      state.authBusy = false;
+      state.authMessage = null;
+      state.authTab = 'login';
+      if (state.view !== 'home') {
+        goHome();
+      } else {
+        renderContent();
+      }
+      renderAccountDialog(true);
+      showToast('Sesión cerrada (modo Local activo)');
+    } catch (err) {
+      state.authBusy = false;
+      showToast(mapAuthError(err));
+      renderAccountDialog(true);
+    }
+  });
+
+  accountDialogEl.querySelector('#btn-export-progress')?.addEventListener('click', () => {
+    const blob = new Blob([exportProgressJson()], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `exaver2-progreso-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Respaldo descargado (.json)');
+  });
+
+  accountDialogEl.querySelector('#input-import-progress')?.addEventListener('change', async (e) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      if (file.size > MAX_BACKUP_BYTES) {
+        throw new Error('El archivo excede el tamaño máximo permitido (512 KB).');
+      }
+      const text = await file.text();
+      const res = await importProgressJson(text);
+      state.authMessage = {
+        type: 'success',
+        text: getUser()
+          ? res.syncedToCloud
+            ? `Respaldo importado (${res.importedCount} retos) y guardado en Cloud Firestore.`
+            : `Respaldo importado localmente (${res.importedCount} retos). No se pudo subir a Firestore.`
+          : `Respaldo importado en modo Local (${res.importedCount} retos).`,
+      };
+      showToast(`Progreso importado (${res.importedCount} retos)`);
+      renderContent();
+      renderAccountDialog(true);
+    } catch (err) {
+      const msg = err?.message || 'Error al importar respaldo';
+      state.authMessage = { type: 'error', text: msg };
+      showToast(msg);
+      renderAccountDialog(true);
+    } finally {
+      input.value = '';
+    }
+  });
+
+  accountDialogEl.querySelector('#btn-modal-reset-zero')?.addEventListener('click', () => {
+    openResetDialog();
+  });
+}
+
+/* ==========================================================================
+   Main Render Shell
+   ========================================================================== */
+
+function ensureShell() {
+  if (contentRootEl && modalRootEl) return;
+  appEl.innerHTML = `
+    <div id="content-root" class="app-shell"></div>
+    <div id="modal-root"></div>
+  `;
+  contentRootEl = document.getElementById('content-root');
+  modalRootEl = document.getElementById('modal-root');
+  ensureModalDialogs();
+}
+
+function renderContent() {
+  ensureShell();
+
+  if (state.loadingData) {
+    contentRootEl.innerHTML = `
+      ${renderHeader()}
+      <main class="main">
+        <div class="loading-wrap">
+          <div class="spinner" aria-hidden="true"></div>
+          <p>Cargando los 181 retos de EXAVER 2…</p>
+        </div>
+      </main>
     `;
     bindHeaderEvents();
     return;
   }
 
   if (state.loadError) {
-    appEl.innerHTML = `
-      <div class="app-shell">
-        ${renderHeader()}
-        <main class="main">
-          <div class="card empty-state">
-            <p style="font-weight:700;color:var(--err);margin:0 0 8px">No se pudieron cargar los retos</p>
-            <p style="margin:0 0 14px;font-size:0.86rem">${escapeHtml(state.loadError)}</p>
-            <button class="btn btn-primary" type="button" onclick="location.reload()">Reintentar</button>
-          </div>
-        </main>
-      </div>
+    contentRootEl.innerHTML = `
+      ${renderHeader()}
+      <main class="main">
+        <div class="card empty-state">
+          <p style="font-weight:700;color:var(--err);margin:0 0 8px">No se pudieron cargar los retos</p>
+          <p style="margin:0 0 14px;font-size:0.86rem">${escapeHtml(state.loadError)}</p>
+          <button class="btn btn-primary" type="button" onclick="location.reload()">Reintentar</button>
+        </div>
+      </main>
     `;
     bindHeaderEvents();
     return;
@@ -1075,36 +1962,28 @@ function render() {
     bodyHtml = renderHome();
   }
 
-  appEl.innerHTML = `
-    <div class="app-shell">
-      ${renderHeader()}
-      ${bodyHtml}
-      ${renderSyncModal()}
-      ${renderResetConfirmModal()}
-    </div>
+  contentRootEl.innerHTML = `
+    ${renderHeader()}
+    ${bodyHtml}
   `;
 
-  bindEvents();
+  bindContentEvents();
 }
 
 /* ==========================================================================
-   Events (minimal targeted updates during practice for buttery UX)
+   Events (minimal targeted updates during practice)
    ========================================================================== */
 
 function bindHeaderEvents() {
-  document.getElementById('btn-go-home')?.addEventListener('click', goHome);
-  document.getElementById('btn-toggle-theme')?.addEventListener('click', () => {
+  contentRootEl.querySelector('#btn-go-home')?.addEventListener('click', goHome);
+  contentRootEl.querySelector('#btn-toggle-theme')?.addEventListener('click', () => {
     setTheme(state.theme === 'dark' ? 'light' : 'dark');
   });
-  document.getElementById('btn-open-sync')?.addEventListener('click', () => {
-    state.resetConfirmOpen = false;
-    state.modalOpen = true;
-    render();
+  contentRootEl.querySelector('#btn-open-sync')?.addEventListener('click', () => {
+    openAccountDialog();
   });
-  document.getElementById('btn-open-reset-zero')?.addEventListener('click', () => {
-    state.modalOpen = false;
-    state.resetConfirmOpen = true;
-    render();
+  contentRootEl.querySelector('#btn-open-reset-zero')?.addEventListener('click', () => {
+    openResetDialog();
   });
 }
 
@@ -1116,8 +1995,7 @@ function updatePracticeUI(changedQNum) {
   const q = ch.questions.find((item) => item.number === Number(changedQNum));
   const word = q && chosen ? q.options[LETTERS.indexOf(chosen)] : '______';
 
-  // Update inline gap in article
-  const inlineGap = document.querySelector(`[data-gap-inline="${numStr}"]`);
+  const inlineGap = contentRootEl.querySelector(`[data-gap-inline="${numStr}"]`);
   if (inlineGap) {
     inlineGap.classList.toggle('answered', Boolean(chosen));
     const wSpan = inlineGap.querySelector('.gap-word');
@@ -1128,8 +2006,7 @@ function updatePracticeUI(changedQNum) {
     );
   }
 
-  // Update option row state
-  const row = document.getElementById(`q-row-${numStr}`);
+  const row = contentRootEl.querySelector(`#q-row-${numStr}`);
   if (row) {
     row.classList.toggle('is-answered', Boolean(chosen));
     const prev = row.querySelector(`[data-q-preview="${numStr}"]`);
@@ -1141,19 +2018,17 @@ function updatePracticeUI(changedQNum) {
     });
   }
 
-  // Update counters & progress bar
   const answeredCount = ch.questions.filter((item) => Boolean(state.answers[String(item.number)])).length;
   const labelText = `${answeredCount} de 8 respondidas`;
-  const topLabel = document.getElementById('practice-status-top');
-  const stickyLabel = document.getElementById('sticky-count');
-  const fill = document.getElementById('practice-progress-fill');
+  const topLabel = contentRootEl.querySelector('#practice-status-top');
+  const stickyLabel = contentRootEl.querySelector('#sticky-count');
+  const fill = contentRootEl.querySelector('#practice-progress-fill');
   if (topLabel) topLabel.textContent = labelText;
   if (stickyLabel) stickyLabel.textContent = labelText;
   if (fill) fill.style.width = `${Math.round((answeredCount / 8) * 100)}%`;
 
-  // Hide stale fallback box on edit
   state.copyFallbackText = '';
-  document.getElementById('copy-fallback-box')?.remove();
+  contentRootEl.querySelector('#copy-fallback-box')?.remove();
 }
 
 async function handleCopyAnswers() {
@@ -1162,12 +2037,12 @@ async function handleCopyAnswers() {
   try {
     await navigator.clipboard.writeText(text);
     state.copyFallbackText = '';
-    document.getElementById('copy-fallback-box')?.remove();
+    contentRootEl.querySelector('#copy-fallback-box')?.remove();
     showToast('Respuestas copiadas al portapapeles');
   } catch {
     state.copyFallbackText = text;
-    render();
-    const ta = document.getElementById('copy-fallback-ta');
+    renderContent();
+    const ta = contentRootEl.querySelector('#copy-fallback-ta');
     if (ta) {
       ta.focus();
       ta.select();
@@ -1186,7 +2061,7 @@ async function handleGrade() {
       `Tienes ${unanswered.length} ${unanswered.length === 1 ? 'hueco sin responder' : 'huecos sin responder'} (${nums}).\n¿Deseas calificar ahora de todas formas?`
     );
     if (!proceed) {
-      const firstRow = document.getElementById(`q-row-${unanswered[0].number}`);
+      const firstRow = contentRootEl.querySelector(`#q-row-${unanswered[0].number}`);
       if (firstRow) {
         firstRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
         firstRow.classList.add('pulse');
@@ -1208,50 +2083,48 @@ async function handleGrade() {
     answers: state.answers,
   });
   window.scrollTo({ top: 0, behavior: 'smooth' });
-  render();
+  renderContent();
   showToast(`Calificación guardada: ${result.score}/${result.total}`);
 }
 
-function bindEvents() {
+function bindContentEvents() {
   bindHeaderEvents();
 
-  // Open challenge buttons
-  appEl.querySelectorAll('[data-open-reto]').forEach((btn) => {
+  contentRootEl.querySelectorAll('[data-open-reto]').forEach((btn) => {
     btn.addEventListener('click', () => openChallenge(Number(btn.dataset.openReto), 'practice'));
   });
 
-  // Home events
-  document.getElementById('btn-filter-errors-cta')?.addEventListener('click', () => {
+  contentRootEl.querySelector('#btn-filter-errors-cta')?.addEventListener('click', () => {
     state.filter = 'errors';
     state.visibleCount = PAGE_SIZE;
-    render();
+    renderContent();
   });
 
-  appEl.querySelectorAll('[data-filter]').forEach((btn) => {
+  contentRootEl.querySelectorAll('[data-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.filter = btn.dataset.filter;
       state.visibleCount = PAGE_SIZE;
-      render();
+      renderContent();
     });
   });
 
-  appEl.querySelectorAll('[data-switch-filter]').forEach((btn) => {
+  contentRootEl.querySelectorAll('[data-switch-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.filter = btn.dataset.switchFilter;
       state.visibleCount = PAGE_SIZE;
-      render();
+      renderContent();
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
   });
 
-  const searchInput = document.getElementById('search-input');
+  const searchInput = contentRootEl.querySelector('#search-input');
   if (searchInput) {
     searchInput.addEventListener('input', (e) => {
       state.search = e.target.value;
       state.visibleCount = PAGE_SIZE;
       const pos = e.target.selectionStart;
-      render();
-      const fresh = document.getElementById('search-input');
+      renderContent();
+      const fresh = contentRootEl.querySelector('#search-input');
       if (fresh) {
         fresh.focus();
         try {
@@ -1261,22 +2134,21 @@ function bindEvents() {
     });
   }
 
-  document.getElementById('btn-show-more')?.addEventListener('click', () => {
+  contentRootEl.querySelector('#btn-show-more')?.addEventListener('click', () => {
     state.visibleCount += PAGE_SIZE;
-    render();
+    renderContent();
   });
 
-  // Practice events
-  document.getElementById('btn-back-home')?.addEventListener('click', goHome);
-  document.getElementById('btn-back-home-bottom')?.addEventListener('click', goHome);
+  contentRootEl.querySelector('#btn-back-home')?.addEventListener('click', goHome);
+  contentRootEl.querySelector('#btn-back-home-bottom')?.addEventListener('click', goHome);
 
-  document.getElementById('btn-view-last-feedback')?.addEventListener('click', () => {
+  contentRootEl.querySelector('#btn-view-last-feedback')?.addEventListener('click', () => {
     if (state.currentChallenge) openChallenge(state.currentChallenge.id, 'feedback');
   });
 
-  appEl.querySelectorAll('[data-jump-q]').forEach((btn) => {
+  contentRootEl.querySelectorAll('[data-jump-q]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const target = document.getElementById(`q-row-${btn.dataset.jumpQ}`);
+      const target = contentRootEl.querySelector(`#q-row-${btn.dataset.jumpQ}`);
       if (target) {
         target.scrollIntoView({ behavior: 'smooth', block: 'center' });
         target.classList.remove('pulse');
@@ -1287,7 +2159,7 @@ function bindEvents() {
     });
   });
 
-  appEl.querySelectorAll('[data-pick-q]').forEach((btn) => {
+  contentRootEl.querySelectorAll('[data-pick-q]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const qNum = btn.dataset.pickQ;
       const letter = btn.dataset.pickLetter;
@@ -1299,11 +2171,10 @@ function bindEvents() {
     });
   });
 
-  document.getElementById('btn-copy-answers')?.addEventListener('click', handleCopyAnswers);
-  document.getElementById('btn-grade')?.addEventListener('click', handleGrade);
+  contentRootEl.querySelector('#btn-copy-answers')?.addEventListener('click', handleCopyAnswers);
+  contentRootEl.querySelector('#btn-grade')?.addEventListener('click', handleGrade);
 
-  // Feedback events
-  document.getElementById('btn-retry-reto')?.addEventListener('click', () => {
+  contentRootEl.querySelector('#btn-retry-reto')?.addEventListener('click', () => {
     if (!state.currentChallenge) return;
     clearDraftAnswers(state.currentChallenge.id);
     state.answers = {};
@@ -1312,12 +2183,12 @@ function bindEvents() {
     state.view = 'practice';
     history.replaceState(null, '', `#/reto/${state.currentChallenge.id}`);
     window.scrollTo({ top: 0, behavior: 'smooth' });
-    render();
+    renderContent();
   });
 
-  appEl.querySelectorAll('[data-jump-fb]').forEach((btn) => {
+  contentRootEl.querySelectorAll('[data-jump-fb]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const card = document.getElementById(`fb-card-${btn.dataset.jumpFb}`);
+      const card = contentRootEl.querySelector(`#fb-card-${btn.dataset.jumpFb}`);
       if (card) {
         card.open = true;
         card.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -1325,109 +2196,11 @@ function bindEvents() {
     });
   });
 
-  appEl.querySelectorAll('[data-lang-mode]').forEach((btn) => {
+  contentRootEl.querySelectorAll('[data-lang-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.resolvedLangMode = btn.dataset.langMode;
-      render();
+      renderContent();
     });
-  });
-
-  // Modal events
-  const backdrop = document.getElementById('modal-backdrop');
-  if (backdrop) {
-    backdrop.addEventListener('click', (e) => {
-      if (e.target === backdrop) {
-        state.modalOpen = false;
-        render();
-      }
-    });
-  }
-  document.getElementById('btn-close-modal')?.addEventListener('click', () => {
-    state.modalOpen = false;
-    render();
-  });
-  document.getElementById('btn-signin-google')?.addEventListener('click', async () => {
-    try {
-      await signInWithGoogle();
-      showToast('Sesión iniciada y progreso sincronizado');
-    } catch (e) {
-      showToast(e.message || 'No se pudo iniciar sesión');
-    }
-  });
-  document.getElementById('btn-signout')?.addEventListener('click', async () => {
-    await signOutUser();
-    showToast('Sesión cerrada (modo local activo)');
-  });
-  document.getElementById('btn-export-progress')?.addEventListener('click', () => {
-    const blob = new Blob([exportProgressJson()], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `exaver2-progreso-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast('Respaldo descargado');
-  });
-  document.getElementById('input-import-progress')?.addEventListener('change', async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const count = await importProgressJson(text);
-      showToast(`Progreso importado (${count} registros)`);
-      state.modalOpen = false;
-      render();
-    } catch (err) {
-      showToast(err.message || 'Error al importar respaldo');
-    }
-  });
-  document.getElementById('btn-modal-reset-zero')?.addEventListener('click', () => {
-    state.modalOpen = false;
-    state.resetConfirmOpen = true;
-    render();
-  });
-  document.getElementById('btn-reset-initial')?.addEventListener('click', () => {
-    resetToInitialHistory(state.initialHistory);
-    state.modalOpen = false;
-    state.filter = 'pending';
-    state.visibleCount = PAGE_SIZE;
-    showToast('Constancia precargada restaurada (retos 2–16)');
-    render();
-  });
-
-  // Reset-to-zero confirmation modal events
-  const resetBackdrop = document.getElementById('reset-modal-backdrop');
-  if (resetBackdrop) {
-    resetBackdrop.addEventListener('click', (e) => {
-      if (e.target === resetBackdrop) {
-        state.resetConfirmOpen = false;
-        render();
-      }
-    });
-  }
-  document.getElementById('btn-close-reset-modal')?.addEventListener('click', () => {
-    state.resetConfirmOpen = false;
-    render();
-  });
-  document.getElementById('btn-cancel-reset-zero')?.addEventListener('click', () => {
-    state.resetConfirmOpen = false;
-    render();
-  });
-  document.getElementById('btn-confirm-reset-zero')?.addEventListener('click', async () => {
-    await resetAllProgressToZero();
-    state.resetConfirmOpen = false;
-    state.modalOpen = false;
-    state.answers = {};
-    state.lastResult = null;
-    state.copyFallbackText = '';
-    state.filter = 'pending';
-    state.visibleCount = PAGE_SIZE;
-    state.view = 'home';
-    state.currentChallenge = null;
-    history.replaceState(null, '', '#/');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-    render();
-    showToast('Todo reseteado: 0 de 181 completados');
   });
 }
 
@@ -1436,30 +2209,49 @@ function bindEvents() {
    ========================================================================== */
 
 async function bootstrap() {
-  render();
+  renderContent();
   try {
-    const [idxRes, histRes] = await Promise.all([
-      fetch('./data/index.json'),
-      fetch('./data/initial-history.json'),
-    ]);
+    const idxRes = await fetch('./data/index.json');
     if (!idxRes.ok) throw new Error(`index.json HTTP ${idxRes.status}`);
     const idxData = await idxRes.json();
     state.index = idxData.items || [];
-    state.initialHistory = histRes.ok ? await histRes.json() : { nextPending: 1, records: {} };
 
-    await initStorage(state.initialHistory);
-    ensureMasterBundle();
-    subscribe(() => {
-      if (state.view === 'home' || state.modalOpen) render();
+    subscribe((snapshot) => {
+      const nextUid = snapshot.user?.uid || null;
+      const uidChanged = nextUid !== state.lastUid;
+      state.lastUid = nextUid;
+
+      if (uidChanged && state.view !== 'home') {
+        state.view = 'home';
+        state.currentChallenge = null;
+        state.answers = {};
+        state.lastResult = null;
+        history.replaceState(null, '', '#/');
+      }
+
+      if (state.view === 'home' || uidChanged) {
+        renderContent();
+      }
+      if (accountDialogEl?.open && (snapshot.user || uidChanged)) {
+        renderAccountDialog(false);
+      }
+      if (snapshot.pendingGuestMerge && snapshot.user) {
+        maybeOpenMergeDialog();
+      }
     });
+
+    await initStorage();
+    state.lastUid = getUser()?.uid || null;
+    ensureMasterBundle();
 
     state.loadingData = false;
     window.addEventListener('hashchange', handleRoute);
     await handleRoute();
+    maybeOpenMergeDialog();
   } catch (e) {
     state.loadingData = false;
     state.loadError = e.message || String(e);
-    render();
+    renderContent();
   }
 }
 
